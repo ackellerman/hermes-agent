@@ -135,11 +135,11 @@ async def test_restart_wait_stops_at_the_cap_with_the_delegation_still_running(r
 @pytest.mark.asyncio
 async def test_stop_drain_waits_for_the_delegation_on_the_drain_deadline(runner):
     """stop()'s drain counts the child as a chat turn: it waits, then gives up on its own deadline."""
-    assert runner._drain_work_counts() == (0, 0, 0, 0)
+    assert runner._drain_work_counts() == (0, 0, 0, 0, 0)  # agents, cron, api, deferred, delegations
     release = threading.Event()
     try:
         _dispatch_blocked_child(release)
-        assert runner._drain_work_counts()[0] == 1
+        assert sum(runner._drain_work_counts()) == 1  # one live child, in the delegations column
         started = time.monotonic()
         _snapshot, timed_out = await runner._drain_active_agents(0.5)
         elapsed = time.monotonic() - started

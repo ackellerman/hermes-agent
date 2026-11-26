@@ -822,8 +822,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
     # Drain / interrupt
     def _drain_work_counts(self) -> tuple:
         """``(agents, cron, api, deferred, delegations)`` the drain waits on; a managed-worker turn is a chat turn."""
+        # Delegations are their own column (the fifth): adding them to the chat column too made one live
+        # child read as two units in the drain's totals.
         return (
-            self._running_agent_count() + managed_turn_count(self) + active_delegation_count(),
+            self._running_agent_count() + managed_turn_count(self),
             self._active_cron_job_count(),
             self._active_api_run_count(), self._active_deferred_agent_worker_count(),
             _active_async_delegation_count(),
