@@ -45,11 +45,15 @@ class _StoreHandle:
         raise AttributeError(name)
 
     # ── the store verbs these tests drive, on the repository/verbs that own them now ──
+    def _sqlite_store(self):
+        """The store under this handle's assembly wrapper (which forwards only the public verbs)."""
+        return getattr(self._store, "_store", None) or self._store
+
     def _read_all(self, sql, params=()):
-        return self._store.holder()._read_all(sql, params)
+        return self._sqlite_store().holder()._read_all(sql, params)
 
     def _read_one(self, sql, params=()):
-        return self._store.holder()._read_one(sql, params)
+        return self._sqlite_store().holder()._read_one(sql, params)
 
     def _kept_children_sql(self):
         sqls = self._store.maintenance._kept_children_sqls()
@@ -185,7 +189,7 @@ def test_schema_current_v32_state_db_gains_the_table_without_a_version_bump(tmp_
                                                 conversation_id="parent", brief={"goal": "g"})
     conn = sqlite3.connect(path)
     try:
-        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 32
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == SCHEMA_VERSION
     finally:
         conn.close()
     assert [r["child_id"] for r in _rows(path)] == ["kid-32"]
@@ -546,8 +550,8 @@ def test_fence_stale_verdict_keeps_a_live_worker_running_until_it_exits(db, monk
     monkeypatch.setattr(child_run, "_HEARTBEAT_INTERVAL", 0.01)
     monkeypatch.setattr(child_run, "_HEARTBEAT_STALE_CYCLES_IDLE", 2)
     monkeypatch.setattr(child_run, "_STALE_RESULT_GRACE_SECONDS", 0.05)
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: None)
-    monkeypatch.setattr(delegate_tool, "_get_worktree_isolation", lambda: False)
+    monkeypatch.setattr(child_run, "_get_child_timeout", lambda: None)
+    monkeypatch.setattr(child_run, "_get_worktree_isolation", lambda: False)
     valve = threading.Timer(30.0, child.release.set)
     valve.daemon = True
     valve.start()
@@ -823,7 +827,7 @@ def _prune_all(db):
 def test_prune_spares_a_kept_childs_sessions_and_continuation(db, monkeypatch):
     monkeypatch.setattr(dc, "_delegation_cfg", dict)
     _old_lineage(db)
-    candidates = {r.id for r in db.list_prune_candidates(older_than_days=None, whole_lineages=True,
+    candidates = {r.session_id for r in db.list_prune_candidates(older_than_days=None, whole_lineages=True,
                                                             last_active_before=time.time() + 60)}
     # r4/D-003: the delegating parent is on the child's ownership chain, so the dry run spares it too.
     assert {"kid-1", "kid-2", "parent"}.isdisjoint(candidates) and "loose" in candidates
@@ -915,17 +919,19 @@ def _idle_kid(db, parent=None):
 def test_prune_fails_closed_when_the_kept_guard_cannot_be_read(db, monkeypatch):
     monkeypatch.setattr(dc, "_delegation_cfg", dict)
     _old_lineage(db)
-    real = db._read_one
+    # The guard's probe runs on the store's own reader, so that is the read that has to fail.
+    holder = db._sqlite_store().holder()
+    real = holder._read_one
 
     def broken(sql, params=()):
         if "sqlite_master" in sql:
             raise sqlite3.OperationalError("database is locked")
         return real(sql, params)
 
-    monkeypatch.setattr(db, "_read_one", broken)
+    monkeypatch.setattr(holder, "_read_one", broken)
     with pytest.raises(sqlite3.OperationalError):
         _prune_all(db)
-    monkeypatch.setattr(db, "_read_one", real)
+    monkeypatch.setattr(holder, "_read_one", real)
     assert db.get_session("kid-1") is not None and db.get_session("kid-2") is not None
 
 
@@ -990,8 +996,9 @@ def test_record_read_without_the_table_returns_empty_and_creates_nothing(db, tmp
 
 
 def test_record_read_on_a_read_only_db(db):
-    store, _ = _idle_kid(db)
+    _idle_kid(db)
     db.close()  # the open handle would keep -wal/-shm alive and make the file writable anyway
+    store = dc.ChildStore(db.db_path)  # a fresh read handle: the closed one's store cannot be reused
     os.chmod(db.db_path, 0o444)
     try:
         assert store.get("kid-1")["status"] == "idle"

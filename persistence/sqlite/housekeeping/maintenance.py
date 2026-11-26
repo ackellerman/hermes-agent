@@ -354,7 +354,9 @@ class SQLiteSessionMaintenance(SessionPortability):
         profile_dir = self._store.scope.profile_dir
         if not protects_transcripts_for(Path(profile_dir) / "state.db"):
             return None, None
-        if self._store.holder()._read_one(
+        store = self._store
+        holder = store.holder() if hasattr(store, "holder") else store._store.holder()
+        if holder._read_one(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (TABLE,)) is None:
             return None, None
         return kept_sessions_sql(_CONTINUATION_EDGE_SQL), kept_conversation_roots_sql()
