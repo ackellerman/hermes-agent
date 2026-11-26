@@ -45,6 +45,16 @@ class _StoreHandle:
         raise AttributeError(name)
 
     # ── the store verbs these tests drive, on the repository/verbs that own them now ──
+    def close(self):
+        """Close the open handle AND release the shared store behind it: the tests that close it to drop
+        -wal/-shm go on reading through fresh handles, and a store left half-closed in the cache is what
+        used to fail them ("persistence handle used after close")."""
+        try:
+            self._store.close()
+        except Exception:
+            pass
+        self._handle.close()
+
     def _sqlite_store(self):
         """The store under this handle's assembly wrapper (which forwards only the public verbs)."""
         return getattr(self._store, "_store", None) or self._store
@@ -996,9 +1006,8 @@ def test_record_read_without_the_table_returns_empty_and_creates_nothing(db, tmp
 
 
 def test_record_read_on_a_read_only_db(db):
-    _idle_kid(db)
+    store, _ = _idle_kid(db)
     db.close()  # the open handle would keep -wal/-shm alive and make the file writable anyway
-    store = dc.ChildStore(db.db_path)  # a fresh read handle: the closed one's store cannot be reused
     os.chmod(db.db_path, 0o444)
     try:
         assert store.get("kid-1")["status"] == "idle"
