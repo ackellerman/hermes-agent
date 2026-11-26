@@ -52,7 +52,10 @@ DETERMINISTIC: dict[str, str] = {
 # ── Always forwarded ─────────────────────────────────────────────────────────────────────
 # PATH locates every binary a test spawns; HOME is the one location tests may read (the
 # conftest redirects HERMES_HOME, not HOME, so subprocess tests keep a stable home).
-BASE_VARS = ("PATH", "HOME")
+# PATHEXT is required on native Windows (without .EXE, PowerShell opens a native child as a
+# document without waiting for its exit) and is forwarded on every platform, as upstream's
+# launcher did, so a POSIX child asked for it still sees it.
+BASE_VARS = ("PATH", "HOME", "PATHEXT")
 
 # ── Temp pointers: forwarded, but sanitised ───────────────────────────────────────────────
 # TMPDIR is the runner's per-attempt disk-backed root and must survive (the runner finds
@@ -73,10 +76,15 @@ TEMP_VARS = ("TMPDIR", "TMP", "TEMP")
 #
 # TEMP/TMP are in this list *for Windows only*. They used to be forwarded on POSIX too,
 # which is how a developer's Hermes scratch dir reached the test suite.
+#
+# PATHEXT is a Windows name but not a Windows-only one: upstream's launcher forwarded it on
+# every platform, and a POSIX child may still be handed it by a test that checks the runner
+# passes a name through (tests/scripts/test_run_tests_shell.py sets it and asserts a POSIX
+# canary sees it). It therefore lives in ALLOWED_VARS, forwarded everywhere when set.
 WINDOWS_LOCATION_VARS = (
     "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "APPDATA", "SYSTEMROOT",
     "TEMP", "TMP",
-    "ComSpec", "PATHEXT", "PROGRAMFILES", "ProgramFiles", "PROGRAMDATA", "ProgramData",
+    "ComSpec", "PROGRAMFILES", "ProgramFiles", "PROGRAMDATA", "ProgramData",
     # The hosted Windows images point PowerShell at a shared module analysis cache CI warms;
     # without it every powershell.exe child re-analyses all modules (~22s on arm64 runners).
     "PSModuleAnalysisCachePath",
@@ -140,8 +148,12 @@ TEST_KNOB_VARS = (
     "HERMES_TEST_DOCKER_IMAGE",
     # HERMES_TEST_FORKSERVER: runner knob; HERMES_E2E_REQUIRE_TUI fails a missing Ink TUI build in
     # tests/e2e/core/terminal; HERMES_E2E_UPGRADE_BASE (older name HERMES_E2E_N1_REF) picks the
-    # release tests/e2e/core/upgrade starts from.
+    # release tests/e2e/core/upgrade starts from; HERMES_E2E_INSTALL_REF installs a patched commit
+    # in its place (proving a leg red), HERMES_E2E_GIT_OBJECTS names an extra object store for its
+    # smart-HTTP origin, HERMES_E2E_KEEP_ROOT keeps its sandbox roots (#150040). All six are read
+    # inside the runner's `env -i`, so dropping one silently runs the default instead.
     "HERMES_TEST_FORKSERVER", "HERMES_E2E_REQUIRE_TUI", "HERMES_E2E_UPGRADE_BASE", "HERMES_E2E_N1_REF",
+    "HERMES_E2E_INSTALL_REF", "HERMES_E2E_GIT_OBJECTS", "HERMES_E2E_KEEP_ROOT",
     # Opt-ins, same class as the knobs above.
     "HERMES_RUN_SLOW_PET_TESTS", "HERMES_E2E_BROWSER", "HERMES_RUN_E2E",
     # Launcher/plugin plumbing: PYTHONPATH carries the developer's live-gateway pytest
