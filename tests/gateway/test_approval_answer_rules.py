@@ -233,7 +233,6 @@ def clean_approvals():
     yield
     with approval._lock:
         approval._gateway_queues.clear()
-        approval._pending.clear()
 
 
 _GATED = {"group_allow_admin_from": [OWNER]}

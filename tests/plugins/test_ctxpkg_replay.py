@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-import hermes_state_common
+import sqlite3
 import plugins.context_engine.ctxpkg.replay as replay_module
 from agent.model_metadata import estimate_tokens_rough
 from plugins.context_engine.ctxpkg.replay import (
@@ -51,10 +51,11 @@ REASONING_MARKER = "zqx-reasoning-only"
 # ── fixtures ───────────────────────────────────────────────────────────────
 
 def _db(tmp_path: Path) -> tuple[Path, sqlite3.Connection]:
-    """A state.db with the real schema, built from ``hermes_state_common.SCHEMA_SQL``."""
+    """A state.db with the real schema, built from the store's own DDL."""
+    from persistence.sqlite._schema_ddl import SCHEMA_SQL
     path = tmp_path / "state.db"
     conn = sqlite3.connect(path)
-    conn.executescript(hermes_state_common.SCHEMA_SQL)
+    conn.executescript(SCHEMA_SQL)
     return path, conn
 
 
