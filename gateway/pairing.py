@@ -246,9 +246,9 @@ def _sync_allowlist_remove(platform: str, user_id: str) -> bool:
         env_var, ids = configured
         remaining = _purge_allowlist_entries(ids, platform, user_id)
         if len(remaining) != len(ids):
-            from gateway.platforms._shared import bridged_env_var
+            from gateway.platforms._shared import bridge_owns_env
 
-            if bridged_env_var(env_var):
+            if bridge_owns_env(env_var):
                 # The value came from config.yaml in THIS process; write nothing.
                 changed = False
             else:

@@ -13,7 +13,7 @@ not what this one-shot process happens to see — the CLI never runs the YAML→
 process env is only trusted where it is *authored*:
 
 * **authored** env allowlist = the profile ``.env`` sets it, or the process env sets it and the
-  YAML→env bridge did not write it (``bridged_env_var``). A bridged value never suppresses a YAML
+  YAML→env bridge did not write it (``bridge_owns_env``). A bridged value never suppresses a YAML
   row: the bridge copies ``allow_from`` into the platform list, which the union then consults.
 * YAML/``extra`` allow lists (``allow_from`` / ``group_allow_from`` / ``allowed_users``) authorize
   only while the profile has NO authored env allowlist at all — that is the only route to
@@ -272,8 +272,7 @@ def _mention_id(entry: str) -> Optional[str]:
     text = str(entry or "").strip()
     if len(text) > 4 and text.startswith("<@") and text.endswith(">"):
         inner = text[2:-1]
-        if inner.startswith("!"):
-            inner = inner[1:]
+        inner = inner.removeprefix("!")
         if inner.isdigit():
             return inner
     return None
@@ -298,7 +297,7 @@ def _matches(platform: str, entry: Any, user_id: str) -> bool:
         from gateway.authz_mixin import _coerce_allow_set, _principal_matches_allowlist
 
         return bool(_principal_matches_allowlist(_source(platform, user_id), user_id, _coerce_allow_set(text)))
-    except Exception:  # noqa: BLE001 - fall back to the pairing store's alias rules, never fail open
+    except Exception:
         from gateway.pairing import _user_ids_match
 
         return bool(_user_ids_match(platform, text, user_id))
@@ -420,17 +419,17 @@ def _authored_entries(home: Path, var: str) -> list[str]:
     """Entries a gateway LOADS for ``var``: the profile ``.env``, plus process env it did not bridge.
 
     This is the only value the YAML-suppressing test may use (F1). The CLI never runs the YAML→env
-    bridge, so a process value that ``bridged_env_var`` reports as this process's own bridge write is
+    bridge, so a process value that ``bridge_owns_env`` reports as this process's own bridge write is
     a replica of ``config.yaml`` — trusting it would make a YAML row disappear precisely when the
     gateway would still authorize it.
     """
     if not var:
         return []
     from agent.secret_scope import load_env_file
-    from gateway.platforms._shared import bridged_env_var
+    from gateway.platforms._shared import bridge_owns_env
 
     from_file = set(_entries(load_env_file(home / ".env").get(var)))
-    process = set() if bridged_env_var(var) else set(_entries(_gate_env(var)))
+    process = set() if bridge_owns_env(var) else set(_entries(_gate_env(var)))
     return sorted(from_file | process)
 
 
@@ -622,7 +621,7 @@ def _env_sources(
 ) -> list[GrantSource]:
     """Env allowlists, provenance-aware: ``.env`` (authored), bridged, process-only."""
     from agent.secret_scope import load_env_file
-    from gateway.platforms._shared import bridged_env_var
+    from gateway.platforms._shared import bridge_owns_env
 
     authored = load_env_file(home / ".env")
     group_user, _group_chat = _group_envs(platform)
@@ -644,7 +643,7 @@ def _env_sources(
         if not var:
             continue
         global_scope = var == "GATEWAY_ALLOWED_USERS"
-        bridged = bridged_env_var(var)
+        bridged = bridge_owns_env(var)
         from_env_file = str(authored.get(var) or "").strip()
         consulted = _entries(_gate_env(var))
         matched = [entry for entry in consulted if _names_principal(platform, entry, user_id)]
@@ -669,7 +668,7 @@ def _env_sources(
     group_chat = _group_envs(platform)[1]
     if group_chat:
         from_env_file = str(authored.get(group_chat) or "").strip()
-        location = _env_location(group_chat, from_env_file, bridged_env_var(group_chat))
+        location = _env_location(group_chat, from_env_file, bridge_owns_env(group_chat))
         chats = sorted(set(_entries(_gate_env(group_chat))) | set(_entries(from_env_file)))
         sources.extend(
             _chat_grant(platform, user_id, location, (group_chat,), chat, group_chat)
@@ -681,7 +680,7 @@ def _env_sources(
         if not var:
             continue
         live_entries = _entries(_gate_env(var))
-        var_location = _env_location(var, str(authored.get(var) or "").strip(), bridged_env_var(var))
+        var_location = _env_location(var, str(authored.get(var) or "").strip(), bridge_owns_env(var))
         if any(_is_wildcard(entry) for entry in live_entries):
             sources.append(GrantSource(
                 kind="wildcard", location=var_location, chat_scope=scope, entry="*",
