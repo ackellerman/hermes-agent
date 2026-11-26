@@ -75,6 +75,7 @@ def test_install_hint_is_the_fix_command():
 def test_legacy_selection_carries_the_extra_only_with_the_cu12_soname(tmp_path, monkeypatch):
     monkeypatch.setattr(extras, "_PLATFORM_GATES", {})
     tree = tmp_path / "venv" / "lib" / "python3.11" / "site-packages"
+    (tree / "hermes_agent-0.0.0.dist-info").mkdir(parents=True)  # what makes it a main-era venv's tree
     lib = tree / "nvidia" / "cublas" / "lib"
     lib.mkdir(parents=True)
     (lib / "libcublas.so.13").write_bytes(b"")

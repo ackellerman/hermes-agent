@@ -235,6 +235,8 @@ def roles(tmp_path, monkeypatch):
         yield launch
 
 
+@pytest.mark.live_system_guard_bypass  # the fixture rewrites HOME to tmp_path/os-home, which is the
+# root the state-db guard reads as the platform's: it cannot tell this temp account home from a live one
 def test_reviewer_profile_window_from_config(monkeypatch, tmp_path, roles):
     """1000 s idle runs for a child that ran as ``reviewer`` (3540 s) and is refused for one that ran as
     ``implementer``, which has no entry and so takes ``default`` (270 s)."""

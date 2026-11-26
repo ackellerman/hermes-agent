@@ -859,7 +859,17 @@ def test_windows_install_update_dispatch_alone_sets_strict():
 
 
 def test_run_tests_forwards_the_strict_switch():
-    """run_tests.sh starts pytest under `env -i`: an unlisted variable never arrives."""
-    text = (_REPO / "scripts/run_tests.sh").read_text(encoding="utf-8-sig")
-    allow = re.search(r"for _test_var in (.*?); do", text, re.DOTALL)
-    assert allow and "HERMES_E2E_STRICT_ACCEPTANCE" in allow.group(1).split()
+    """run_tests.sh starts pytest under `env -i`: an unlisted variable never arrives.
+
+    The list is one definition, ``tests/_fixtures/env_policy.py`` (the runner, the parallel
+    launcher and ``tests/conftest.py`` all read it), so that is where the switch has to be."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "env_policy_under_test", _REPO / "tests" / "_fixtures" / "env_policy.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    allow = tuple(
+        name for attr in ("TEST_KNOB_VARS", "ALLOWED_VARS") for name in getattr(module, attr, ())
+    )
+    assert "HERMES_E2E_STRICT_ACCEPTANCE" in allow

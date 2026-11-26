@@ -11,6 +11,8 @@ import sqlite3
 import time
 from unittest.mock import patch
 
+import pytest
+
 from tests.tools.test_delegate_continue_kept_children import (
     _KeptModel, _forget_process_state, _kept_parent, _kept_rows, _spawn_kept,
 )
@@ -38,6 +40,8 @@ def _set_kept_status(parent, sid, status):
     conn.close()
 
 
+@pytest.mark.live_system_guard_bypass  # HOME is rewritten to tmp_path/os-home: the state-db guard reads
+# that as the platform root, so it cannot tell this temp account home from a live one
 def test_list_payload_uses_the_rows_own_window(tmp_path, monkeypatch):
     """Two kept children at the same age (1000 s): the ``reviewer`` child reports the reviewer window (3540 s, warm)
     and the ``implementer`` child the ``default`` one (270 s, cold). The viewer's own window gives 270 to both, so
@@ -48,6 +52,9 @@ def test_list_payload_uses_the_rows_own_window(tmp_path, monkeypatch):
     _write_profile(launch, host="launch.invalid", model="launch-model", key="launch-key",
                    delegation={"resume_window_seconds": {"default": 270, "reviewer": 3540}})
     monkeypatch.setenv("HOME", str(tmp_path / "os-home"))
+    # The guard reads ~/.hermes from HOME for its "real root", and HOME here is this temp account home: the
+    # marker covers this process, the env var covers the kept-children workers it spawns.
+    monkeypatch.setenv("HERMES_STATE_DB_GUARD_BYPASS", "1")
     monkeypatch.setenv("HERMES_HOME", str(launch))
     monkeypatch.setenv("PROFILE_KEY", "launch-key")
 
