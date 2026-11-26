@@ -21,68 +21,6 @@ __all__ = [
 ]
 
 ProgressCallback = Callable[[dict[str, Any]], None]
-_CANONICAL_TABLES = (
-    "system_prompts", "sessions", "messages", "session_model_usage", "compression_locks", "gateway_routing",
-    "async_delegations",
-)
-_TOPIC_TABLES = ("telegram_dm_topic_mode", "telegram_dm_topic_bindings")
-
-
-def _init_delivery_ledger_schema(conn: sqlite3.Connection) -> None:
-    from gateway.delivery_ledger import _initialize_schema
-    _initialize_schema(conn)
-
-
-def _init_delegate_children_schema(conn: sqlite3.Connection) -> None:
-    from tools.delegate_children import ensure_table
-    ensure_table(conn)
-
-
-# state.db tables created lazily by a gateway module (base ``SessionDB`` never creates them on a fresh
-# destination) -> the initializer owning their DDL. Recovery creates them before copying so owed rows
-# don't silently vanish from a "complete" salvage. Register new lazy tables HERE, not as ``if table ==``.
-# See #100313, #86236.
-_AUXILIARY_TABLE_SCHEMAS: dict[str, Callable[[sqlite3.Connection], None]] = {
-    "delivery_obligations": _init_delivery_ledger_schema,
-    "delegate_children": _init_delegate_children_schema,  # kept delegated children (and their prune protection)
-}
-_AUXILIARY_TABLES = tuple(_AUXILIARY_TABLE_SCHEMAS)
-# Salvage is a transcript output, not a runnable clone of accepted work. Copying
-# only part of this ledger could replay already-started effects or adopt workers
-# from another owner. Inventory and report the exclusions rather than losing them
-# silently. Activation under exclusive ownership creates a fresh runtime epoch;
-# ordinary full backup/restore instead preserves the complete ledger for startup
-# reconciliation (started -> unknown; never blindly replay started work).
-_RUNTIME_TABLES = ("runtime_epoch", "session_admissions", "worker_executions", "worker_receipts")
-_INVENTORY_TABLES = (*_CANONICAL_TABLES, "state_meta", *_TOPIC_TABLES, *_AUXILIARY_TABLES, *_RUNTIME_TABLES)
-
-# Derived-index / optional-schema markers: a fresh destination regenerates these, never copies them.
-_GENERATED_META_KEYS = frozenset({
-    "fts_storage_version", "fts_optimize_available", "fts_rebuild_high_water", "fts_rebuild_progress",
-    "fts_cjk_stale", "fts_cjk_rebuild_high_water", "fts_cjk_rebuild_progress", "telegram_dm_topic_schema_version",
-    "fts_tool_full_content_high_water",  # retired marker; never copied into a recovered store
-})
-_SIDECAR_SUFFIXES = ("", "-wal", "-shm", "-journal")
-_MINIMUM_SPACE_HEADROOM = 256 * 1024 * 1024
-_MAX_SALVAGE_RANGE_QUERIES = 10_000
-_MIN_SQLITE_ROWID = -(2**63)
-_MAX_SQLITE_ROWID = 2**63 - 1
-
-
-class SessionRecoveryError(RuntimeError):
-    """Base error for offline session recovery."""
-
-
-class SessionRecoverySafetyError(SessionRecoveryError):
-    """Raised before recovery when a path or overwrite guard fails."""
-
-
-class SessionRecoverySourceError(SessionRecoveryError):
-    """Raised when the source cannot provide the required canonical tables."""
-
-
-def _sidecar_path(db_path: Path, suffix: str) -> Path:
-    return db_path if not suffix else db_path.with_name(db_path.name + suffix)
 
 
 def _resolved_output_path(path: Path) -> Path:
