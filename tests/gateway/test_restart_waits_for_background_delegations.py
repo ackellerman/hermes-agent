@@ -174,7 +174,9 @@ def test_draining_status_and_active_work_verb_name_the_delegation_once(runner):
         assert delegation_units[0]["delegation_id"] == delegation_id
         answer = active_work_verb(runner, SimpleNamespace(call_soon_threadsafe=lambda fn: fn()))({})
         assert answer["active_agents"] == 1
-        assert [u["kind"] for u in answer["active_work"]] == ["delegation"]
+        # The verb also names processes and queued notices now; this pins the delegation's own row.
+        delegation_rows = [u for u in answer["active_work"] if u["kind"] == "delegation"]
+        assert len(delegation_rows) == 1 and delegation_rows[0]["delegation_id"] == delegation_id
         assert answer["active_work"][0]["delegation_id"] == delegation_id
     finally:
         release.set()
