@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from typing import Any, Optional
 from unittest.mock import MagicMock
 
-import yaml
+import hermes_yaml as yaml  # the repo's ruamel.yaml wrapper: PyYAML is not a dependency
 
 from tests.fakes.platforms import discord_voice_session as fx  # first: installs the discord mock
 

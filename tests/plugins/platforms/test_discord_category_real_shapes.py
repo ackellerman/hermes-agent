@@ -10,8 +10,11 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import discord
 import pytest
+
+# The real discord.py lives in the opt-in ``messaging`` extra, which the test environment does not
+# install: skip the module rather than error at collection (``_real_discord`` skips for the same reason).
+discord = pytest.importorskip("discord", reason="real discord.py (messaging extra) is not installed")
 
 from plugins.platforms.discord.adapter import DiscordAdapter
 

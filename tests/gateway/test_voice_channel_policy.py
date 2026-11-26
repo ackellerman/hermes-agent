@@ -5,7 +5,8 @@ import logging
 from pathlib import Path
 
 import pytest
-import yaml
+
+import hermes_yaml as yaml  # the repo's ruamel.yaml wrapper: PyYAML is not a dependency
 
 from gateway.voice_channel_policy import load_voice_policy, resolve_voice_policy
 
