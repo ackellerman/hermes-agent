@@ -302,8 +302,7 @@ def _profile_option_route(home: Path, route: Mapping[str, Any], config: Optional
     unused."""
     from hermes_cli.config import load_config_readonly
     from hermes_constants import resolve_reasoning_config
-    from tools.delegate_tool import _resolve_delegation_credentials  # the facade is the patch seam
-    from tools.delegate_tool_config import ResolvedReasoning
+    from tools.delegate_tool_config import ResolvedReasoning, _resolve_delegation_credentials
     _refuse_under_worker_snapshot(home)
     if str(route.get("base_url") or "").strip():
         raise DelegationRouteError(
@@ -357,7 +356,6 @@ def _resolve_route(route: dict[str, Any], parent_agent: Any, backend: str,
             return replace(_profile_option_route(_profile_home(route["profile"]), route, config, parent_agent),
                            backend=backend)
         return replace(_profile_route(_profile_home(route["profile"]), config, parent_agent), backend=backend)
-    from tools.delegate_tool import _resolve_delegation_credentials  # the facade is the patch seam
     creds = _resolve_delegation_credentials(route, parent_agent)
     if route.get("service_tier") not in (None, ""):
         from tools.delegate_tool_tuning import task_service_tier
