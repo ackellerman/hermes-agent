@@ -1206,25 +1206,34 @@ class GatewaySlashCommandsMixin(
         return "\n".join(lines + ["", t("gateway.bundles.invoke_hint")])
 
     def _blocking_approval_or_stale(self, event: MessageEvent, stale_key: str, none_key: str,
-                                    resolve_all: bool = False, choice: str = "once"):
+                                    resolve_all: bool = False, choice: str = "once",
+                                    request_id: Optional[str] = None):
         """``(session_key, None, request_ids)`` when an agent thread is blocked on approval and the
         sender may answer the approvals this command selects (*choice* names its ``/approve`` or
         ``/deny`` for the chat's slash policy: the bare-word "always" lands here without dispatch's
-        gate), else ``(session_key, reply, [])``.
+        gate), else ``(session_key, reply, [])``. ``request_id`` (the bare-word route) narrows the
+        selection to that one request: a bare word answers the running turn's own, never an older
+        background child's.
         A pending-approvals entry with no blocked thread is a stale prompt: drop it and say so."""
         from tools.approval import has_blocking_approval
         from gateway.platforms.base_exec_approval import approval_answer_needs_person
         session_key = self._session_key_for_source(event.source)
         if approval_answer_needs_person(event.source):
-            return session_key, t("gateway.exec_approval.needs_person")
+            return session_key, t("gateway.exec_approval.needs_person"), []
         if has_blocking_approval(session_key):
             from gateway.relay.admitted_authors import answer_admitted
             from gateway.approval_actor import answerable_request_ids, refusal_text
             from gateway.slash_access import policy_for_runner_source
+            # ``request_id`` (the bare-word route) selects exactly the running turn's own request:
+            # without it the selector takes the oldest, which may be an older background child's.
             ids, requester = answerable_request_ids(
-                session_key, event.sender_id(), resolve_all=resolve_all, choice=choice,
+                session_key, event.sender_id(), request_id=request_id, resolve_all=resolve_all, choice=choice,
                 admin_ids=policy_for_runner_source(self, event.source), admitted=answer_admitted(event))
-            return (session_key, refusal_text(requester), []) if requester else (session_key, None, ids)
+            if requester:
+                return session_key, refusal_text(requester), []
+            if not ids:
+                return session_key, t(stale_key), []
+            return session_key, None, ids
         _approval_state = self._peek_session_state(session_key)
         if _approval_state is not None and _approval_state.persistent.approvals is not None:
             _approval_state.persistent.approvals = None
@@ -1238,7 +1247,8 @@ class GatewaySlashCommandsMixin(
         # Args: "all", "all session", "all always", "session", "always" ("always" beats "session").
         args = event.get_command_args().strip().lower().split()
         session_key, stale, request_ids = self._blocking_approval_or_stale(
-            event, "gateway.approval_expired", "gateway.approve.no_pending", resolve_all="all" in args)
+            event, "gateway.approval_expired", "gateway.approve.no_pending", resolve_all="all" in args,
+            request_id=request_id)
         if stale:
             return stale
         choices = {_APPROVE_CHOICE_BY_ARG[a] for a in args if a in _APPROVE_CHOICE_BY_ARG}
@@ -1265,7 +1275,8 @@ class GatewaySlashCommandsMixin(
         tokens = raw_args.split()
         resolve_all = bool(tokens) and tokens[0].lower() == "all"
         session_key, stale, request_ids = self._blocking_approval_or_stale(
-            event, "gateway.deny.stale", "gateway.deny.no_pending", resolve_all=resolve_all, choice="deny")
+            event, "gateway.deny.stale", "gateway.deny.no_pending", resolve_all=resolve_all, choice="deny",
+            request_id=request_id)
         if stale:
             return stale
         reason = (raw_args[len(tokens[0]):].strip() if resolve_all else raw_args)[:280].strip()

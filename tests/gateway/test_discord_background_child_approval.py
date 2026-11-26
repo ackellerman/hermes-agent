@@ -134,7 +134,6 @@ def discord(tmp_path, monkeypatch):
     with approval._lock:
         approval._gateway_notify_cbs.clear()
         approval._gateway_queues.clear()
-        approval._pending.clear()
     bot.close()
 
 
@@ -312,7 +311,7 @@ def test_child_in_a_thread_discord_can_no_longer_reach_is_refused_not_pending(di
     assert decision.get("status") != "pending_approval"
     assert decision["outcome"] == "notify_failed"
     assert child.ran == []
-    assert not approval.has_blocking_approval(key) and key not in approval._pending
+    assert not approval.has_blocking_approval(key) and approval.get_pending_gateway_approval(key) is None
     assert not any(ch.sent for ch in discord.channels.values()), "nothing is posted into another chat instead"
 
 
@@ -330,7 +329,7 @@ def test_child_of_a_chatless_parent_gets_the_no_approval_channel_refusal(discord
     assert decision["outcome"] == "notify_failed"
     assert "no approval channel" in decision["message"]
     assert child.ran == []
-    assert not approval.has_blocking_approval(key) and key not in approval._pending
+    assert not approval.has_blocking_approval(key) and approval.get_pending_gateway_approval(key) is None
     assert not any(ch.sent for ch in discord.channels.values())
 
 
@@ -343,7 +342,7 @@ def test_approvals_off_child_runs_without_a_prompt(discord, monkeypatch):
     assert child.decisions[0]["approved"] is True
     assert child.ran == [COMMAND]
     assert not any(ch.sent for ch in discord.channels.values()), "approvals off never posts a card"
-    assert not approval.has_blocking_approval(key) and key not in approval._pending
+    assert not approval.has_blocking_approval(key) and approval.get_pending_gateway_approval(key) is None
 
 
 def test_smart_approve_child_runs_without_a_prompt(discord, monkeypatch):
@@ -357,7 +356,7 @@ def test_smart_approve_child_runs_without_a_prompt(discord, monkeypatch):
     assert child.decisions[0].get("smart_approved") is True
     assert child.ran == [COMMAND]
     assert not any(ch.sent for ch in discord.channels.values()), "a smart APPROVE never posts a card"
-    assert not approval.has_blocking_approval(key) and key not in approval._pending
+    assert not approval.has_blocking_approval(key) and approval.get_pending_gateway_approval(key) is None
 
 
 def _text_prompt_reached(bot: _Discord, key: str) -> dict:

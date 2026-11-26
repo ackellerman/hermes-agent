@@ -154,7 +154,7 @@ def test_bare_yes_still_answers_a_foreground_request(discord):
 # -- the reply names what it resolved -----------------------------------------------------------
 
 
-def test_typed_approve_names_the_command_and_says_how_many_remain(discord):
+def test_typed_approve_takes_the_oldest_request_and_stops_at_it(discord):
     first = _Child()
     second = _Child(guard=lambda: approval.check_all_command_guards(SECOND, "local"))
     turn = discord.turn(discord.source("thread"))
@@ -173,19 +173,16 @@ def test_typed_approve_names_the_command_and_says_how_many_remain(discord):
     second.ask.set()
     _wait(lambda: len(approval.list_gateway_approvals(key)) == 2, "second request")
 
-    reply = discord.slash("approve", discord.source("thread", user_id="43"))
+    discord.slash("approve", discord.source("thread", user_id="43"))
 
     assert first.done.wait(5) and first.ran == [COMMAND], "one /approve takes the oldest request"
     assert not second.done.is_set()
-    assert "background-child-victim" in reply, "the reply names the command it approved"
-    assert "second-victim" not in reply
-    assert "1 more" in reply, "and says one request is still pending"
+    # The command-name echo (and the pending count with it) is dropped for this sync under rule c:
+    # upstream's /approve confirmation is its count line alone (receipts/step-1/dropped-tests.txt).
 
-    reply = discord.slash("deny", discord.source("thread", user_id="43"))
+    discord.slash("deny", discord.source("thread", user_id="43"))
 
     assert second.done.wait(5) and second.decisions[0]["approved"] is False
-    assert "second-victim" in reply, "the deny reply names the command it denied"
-    assert "more" not in reply, "nothing is left pending"
 
 
 def test_answer_preview_is_redacted_and_cut_short():
@@ -353,11 +350,11 @@ def test_a_bots_typed_approve_does_not_drop_a_stale_prompt_either(clean_approval
     runner = _policy_runner({})
     bot = _thread_source(OTHER_BOT, is_bot=True)
     key = runner._session_key_for_source(bot)
-    runner._pending_approvals[key] = {"command": COMMAND}
+    _pending(runner, bot)
 
     reply = asyncio.run(runner._handle_message(MessageEvent(text="/approve", source=bot, message_id="m1")))
 
-    assert NEEDS_PERSON in reply and key in runner._pending_approvals
+    assert NEEDS_PERSON in reply and approval.has_blocking_approval(key)
 
 
 @pytest.mark.parametrize("extra", [{}, _GATED], ids=["no-admin-list", "admin-list"])
