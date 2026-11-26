@@ -79,6 +79,35 @@ def classify(entry: dict[str, Any], stop_cause: Optional[str]) -> tuple[str, Opt
 _CAS_TRIES = 8
 
 
+def store_scope_of(handle: Any) -> Any:
+    """The profile scope of a storage handle, or None when it names none.
+
+    A ``Persistence`` names its scope; the deprecated ``hermes_state.SessionDB`` shim names the store it
+    wraps (and, failing that, the file or profile dir it opened); a bare ``db_path`` names its parent.
+    Falling back to the ambient profile is never right here: the child's row must land in the same store
+    as its parent's (lineage), so callers get None rather than a different profile.
+    """
+    from persistence_assembly import Persistence, profile_scope
+    if handle is None:
+        return None
+    if isinstance(handle, Persistence):
+        return handle.scope
+    wrapped = getattr(handle, "_store", None)
+    scope = getattr(wrapped, "scope", None) if wrapped is not None else None
+    if scope is not None:
+        return scope
+    target = getattr(handle, "_target", None)
+    directory = getattr(target, "profile_dir", None) if target is not None else None
+    if isinstance(target, (str, Path)):
+        directory = Path(target).parent if Path(target).name == "state.db" else Path(target)
+    if isinstance(directory, (str, Path)):
+        return profile_scope(home=Path(directory))
+    path = getattr(handle, "db_path", None)
+    if isinstance(path, (str, Path)):
+        return profile_scope(home=Path(path).parent)
+    return None
+
+
 def _db_path_for(parent_agent: Any = None) -> Any:
     """The profile store the parent's children write their transcripts to (its ``state.db`` path, or the scope of a
     storage handle), else this scope's profile; None in a managed worker, which owns no ledger."""

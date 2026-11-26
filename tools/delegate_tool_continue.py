@@ -65,14 +65,10 @@ def _release_resume(sid: str, spec: dict[str, Any]) -> None:
 def _transcript_store(parent_agent: Any) -> Iterator[Any]:
     """A handle on the store the parent's children write to (``_open_child_session_db``), or None. Never the
     parent's own object: a gateway parent holds an async wrapper whose methods are coroutines."""
-    from persistence_assembly import Persistence, open_persistence, profile_scope
-    parent_db = getattr(parent_agent, "_session_db", None)
-    db_path = getattr(parent_db, "db_path", None)
-    if isinstance(parent_db, Persistence):
-        scope = parent_db.scope
-    elif isinstance(db_path, (str, Path)):
-        scope = profile_scope(home=Path(db_path).parent)
-    else:
+    from persistence_assembly import open_persistence
+    from tools.delegate_tool_resumable import store_scope_of
+    scope = store_scope_of(getattr(parent_agent, "_session_db", None))
+    if scope is None:
         yield None
         return
     with open_persistence(scope) as store:
@@ -160,6 +156,7 @@ def _segment_tip(db: Any, sid: str, session_id: str) -> str:
 def _start(
     sid: str, message: str, spec: dict[str, Any], parent_agent: Any, background: bool,
     record: Optional[dict[str, Any]] = None, run_origin: str = "continue",
+    built: Optional[list] = None,
 ) -> tuple[Optional[str], Optional[str]]:
     """Rebuild, hydrate and dispatch the continued child: ``(tool result JSON, None)`` or ``(None, error)`` when
     it was refused before anything ran."""
@@ -198,6 +195,8 @@ def _start(
         )
         if err:
             return None, err
+        if built is not None and children:
+            built.append(children[0][2])  # the caller's failure path gives it the never-started teardown
         db.sessions.reopen(session_id)  # its close() ended it; the continued child's close() ends it again
         children[0][2]._delegate_continue_history = history
         children[0][2]._delegate_run_origin = run_origin  # a parent's own continue ends automatic resumes of it
@@ -220,6 +219,16 @@ def _start(
         detached_only=run_origin == "auto",
     )
     return _run_batch(batch, background), None
+
+
+def _discard_unstarted(parent_agent: Any, built: list[Any]) -> None:
+    """A child rebuilt for a continue that then failed before dispatch is attached with its session reopened:
+    give it the spawn path's teardown for a child that never started (detach, close — which ends its session
+    again). Only reached when nothing was dispatched, so every child in *built* is still this call's."""
+    from types import SimpleNamespace
+    from tools.delegate_tool_dispatch import _release_unstarted_child
+    for child in built:
+        _release_unstarted_child(SimpleNamespace(parent_agent=parent_agent), child)
 
 
 def _child_profile(spec: dict[str, Any], parent_agent: Any) -> Optional[str]:
@@ -322,12 +331,15 @@ def continue_subagent(subagent_id: Optional[str], message: Optional[str], parent
             from tools.delegate_tool_resumable import release
             release(parent_agent, sid, record)
         return tool_error(stale)
+    built: list[Any] = []
     try:
-        result, err = _start(sid, text, spec, parent_agent, background, record, "auto" if auto else "continue")
+        result, err = _start(sid, text, spec, parent_agent, background, record,
+                             "auto" if auto else "continue", built=built)
     except Exception as exc:
         logger.warning("delegate_task continue of %s failed before dispatch", sid, exc_info=True)
         result, err = None, f"Could not continue subagent '{sid}': {exc}"
     if result is None:
+        _discard_unstarted(parent_agent, built)
         _release_resume(sid, spec)
         if record is not None:
             from tools.delegate_tool_resumable import release

@@ -87,7 +87,16 @@ def _parent(session_id="parent-sess", db=None):
 
 
 def _temp_scope():
-    """A fresh home for one store, outside the checkout and the profile tree."""
+    """The store these tests seed: the ambient profile's while its home is a real path (the async
+    delegation ledger is ambient, so recovery has to read the same store), else a fresh home.
+
+    A symbolic profile id bound as a home is a RELATIVE path: ``profile_scope()`` over it seeded
+    ``<cwd>/<id>`` inside the checkout (the conftest guard's finding), so that case gets a temp home.
+    """
+    from hermes_constants import get_hermes_home
+    home = Path(get_hermes_home())
+    if home.is_absolute():
+        return profile_scope(home=home)
     return profile_scope(home=Path(tempfile.mkdtemp(prefix="hermes-delegate-continue-")))
 
 

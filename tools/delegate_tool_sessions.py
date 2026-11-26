@@ -28,6 +28,9 @@ def stored_child_session(store: Any, subagent_id: str, conversation_ids: Iterabl
     ancestors = frozenset(sid for sid in conversation_ids if sid)
     if not subagent_id or not ancestors:
         return None
+    # A deprecated ``hermes_state.SessionDB`` shim carries only the plugin-guide verbs; the store it
+    # wraps is the interface these reads need.
+    store = getattr(store, "_store", None) or store
     candidates = store.sessions.subagent_session_ids(subagent_id, SUBAGENT_ID_KEY)
     get, owns = _lineage_reader(store, ancestors)
     owned = [sid for sid in candidates if owns(sid)]

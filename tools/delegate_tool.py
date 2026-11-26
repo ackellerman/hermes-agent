@@ -146,8 +146,22 @@ def _open_child_session_db(parent_agent) -> Any:
             # A wrapper with no db_path (the hermes_state stand-in) beside the handle it forwards to.
             scope = parent_persistence.scope
         else:
-            _parent_db_path = getattr(parent_session_db, "db_path", None)
-            scope = profile_scope(home=Path(_parent_db_path).parent) if _parent_db_path is not None else profile_scope()
+            # The deprecated ``hermes_state.SessionDB`` shim carries no ``db_path``; the store it wraps
+            # names its profile scope, and its ``_target`` names the file (or the profile dir) it opened.
+            # Falling through to the ambient profile would put the child's row in ANOTHER store, which
+            # breaks ``parent_session_id`` lineage (a foreign-key refusal at the child's first write).
+            wrapped = getattr(parent_session_db, "_store", None)
+            scope = getattr(wrapped, "scope", None) if wrapped is not None else None
+            if scope is None:
+                target = getattr(parent_session_db, "_target", None)
+                directory = getattr(target, "profile_dir", None) if target is not None else None
+                if isinstance(target, (str, Path)):
+                    directory = Path(target).parent if Path(target).name == "state.db" else Path(target)
+                if isinstance(directory, (str, Path)):
+                    scope = profile_scope(home=Path(directory))
+            if scope is None:
+                _parent_db_path = getattr(parent_session_db, "db_path", None)
+                scope = profile_scope(home=Path(_parent_db_path).parent) if _parent_db_path is not None else profile_scope()
         return open_persistence(scope, eager=True)
     return None
 

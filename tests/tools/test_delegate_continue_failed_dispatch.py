@@ -16,13 +16,19 @@ from tests.tools.test_delegate_continue import _completion, _db_path, _parent, _
 
 
 
+def _end_session(store, session_id):
+    """End a session through the storage interface (a deprecated shim wraps the store that owns it)."""
+    store = getattr(store, "_store", None) or store
+    store.sessions.end(session_id, "agent_close")
+
+
 class _ClosingModel(_ScriptedModel):
     """Children whose ``close()`` ends their session row, as ``AIAgent.close()`` does."""
 
     def __call__(self, **kw):
         child = super().__call__(**kw)
         db = kw["session_db"]
-        child.close.side_effect = lambda: db.end_session(child.session_id, "agent_close")
+        child.close.side_effect = lambda: _end_session(db, child.session_id)
         self.children = [*getattr(self, "children", []), child]
         return child
 
