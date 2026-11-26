@@ -131,26 +131,37 @@ async def test_restart_wait_holds_stop_until_the_delegation_finishes(runner):
 
 
 @pytest.mark.asyncio
-async def test_restart_wait_stops_at_the_cap_with_the_delegation_still_running(runner):
-    """The cap still ends the wait — a child cannot pin the gateway past restart_after_turn_timeout."""
+async def test_restart_wait_warns_at_the_cap_and_does_not_interrupt_the_delegation(runner, monkeypatch):
+    """Ruling 2026-11-13: the cap only warns; a live child keeps the restart waiting, unintruded."""
+    import gateway.restart_when_idle as idle_mod
     runner._restart_after_turn_timeout = 0.5
     stop_called = asyncio.Event()
     runner.stop = _stop_recorder(stop_called)
+    warned = asyncio.Event()
+    named: list[str] = []
+
+    def _warn(msg, *args):
+        if "NOT interrupted" in msg:
+            named.append(str(args))
+            warned.set()
+
+    monkeypatch.setattr(idle_mod.logger, "warning", _warn)
     release = threading.Event()
     try:
-        _dispatch_blocked_child(release)
-        started = time.monotonic()
+        delegation_id = _dispatch_blocked_child(release)
         assert runner.request_restart(detached=False, via_service=True) is True
-        await asyncio.wait_for(runner._restart_task, timeout=5.0)
-        elapsed = time.monotonic() - started
-        assert 0.45 <= elapsed < 3.0, elapsed
-        runner.stop.assert_awaited_once_with(
-            restart=True, detached_restart=False, service_restart=True
-        )
-        # Never released: stop() interrupted it after the cap, exactly as for a timed-out turn.
-        assert delegation.active_count() == 1
+        await asyncio.wait_for(warned.wait(), timeout=5.0)  # past the cap: warned, not stopped
+        assert delegation_id in named[-1], "the cap warning names the unit still running"
+        assert delegation.active_count() == 1, "the child was not interrupted"
+        runner.stop.assert_not_awaited()
+        assert not runner._restart_task.done(), "the wait continues past the cap"
     finally:
         release.set()
+    await _acknowledge_completed_notices(runner)
+    await asyncio.wait_for(runner._restart_task, timeout=5.0)
+    runner.stop.assert_awaited_once_with(
+        restart=True, detached_restart=False, service_restart=True
+    )
 
 
 @pytest.mark.asyncio
@@ -195,9 +206,9 @@ def test_draining_status_and_active_work_verb_name_the_delegation_once(runner):
         assert delegation_units[0]["delegation_id"] == delegation_id
         answer = active_work_verb(runner, SimpleNamespace(call_soon_threadsafe=lambda fn: fn()))({})
         assert answer["active_agents"] == 1
-        # The verb also names processes and queued notices now; this pins the delegation's own row.
+        # The verb also names processes and queued notices now; pin the row by the delegation's id,
+        # not by its position.
         delegation_rows = [u for u in answer["active_work"] if u["kind"] == "delegation"]
-        assert len(delegation_rows) == 1 and delegation_rows[0]["delegation_id"] == delegation_id
-        assert answer["active_work"][0]["delegation_id"] == delegation_id
+        assert [u["delegation_id"] for u in delegation_rows] == [delegation_id]
     finally:
         release.set()

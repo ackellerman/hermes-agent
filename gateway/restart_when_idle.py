@@ -117,12 +117,6 @@ async def await_idle(runner) -> bool:
     last_status = 0.0
     while not _idle(runner):
         now = loop.time()
-        # The cap ends the wait: a child (or a notice whose route is gone) cannot pin the gateway past
-        # ``restart_after_turn_timeout``. The caller force-stops the budgets and interrupts the work.
-        if warn_every > 0 and now - started >= warn_every:
-            logger.warning("Restart wait cap (%.1fs) reached; stopping now and interrupting: %s",
-                           warn_every, _log_view(runner._describe_active_work()))
-            return False
         if now >= next_warn:
             logger.warning(
                 "Restart still waiting after %.0fs; live work is NOT interrupted (only a forced "
