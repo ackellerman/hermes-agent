@@ -156,6 +156,10 @@ TEST_KNOB_VARS = (
     "HERMES_E2E_INSTALL_REF", "HERMES_E2E_GIT_OBJECTS", "HERMES_E2E_KEEP_ROOT",
     # Opt-ins, same class as the knobs above.
     "HERMES_RUN_SLOW_PET_TESTS", "HERMES_E2E_BROWSER", "HERMES_RUN_E2E",
+    # tests/contracts/conftest.py's accounting artifact: it reads the path in pytest_configure (the
+    # xdist refusal) and again in pytest_sessionfinish (the write), so a sandbox that drops it
+    # silently turns the whole opt-in off (tests/contracts/core/test_contract_accounting.py).
+    "HERMES_CONTRACT_ACCOUNTING",
     # Launcher/plugin plumbing: PYTHONPATH carries the developer's live-gateway pytest
     # plugin, PYTEST_PLUGINS enables it.
     "PYTHONPATH", "PYTEST_PLUGINS",

@@ -117,10 +117,11 @@ def test_a_call_built_from_the_joined_schema_continues_the_child_inside_the_call
     with patch("run_agent.AIAgent", side_effect=model):
         first = json.loads(delegate_tool.delegate_task(
             tasks=[{"goal": "write parser"}], background=True, parent_agent=parent))
-        follow_up["subagent_id"] = first["results"][0]["subagent_id"]
+        follow_up["subagent_id"] = first["subagent_ids"][0]
         again = json.loads(delegate_tool.delegate_task(**follow_up, background=True, parent_agent=parent))
-    assert again["results"][0]["subagent_id"] == follow_up["subagent_id"]
-    assert "done: add tests" in again["results"][0]["summary"]
+    # Upstream's background answer is a dispatch handle (the result re-enters as a later message),
+    # so what the call itself must show is the same child continued - not a summary.
+    assert again["subagent_ids"] == [follow_up["subagent_id"]], again
     assert model.turns[1]["session_id"] == model.turns[0]["session_id"]
     assert model.turns[1]["history"][-1]["content"] == "done: write parser"
 

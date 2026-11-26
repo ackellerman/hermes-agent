@@ -118,5 +118,8 @@ def test_siblings_share_every_block_before_their_task_text_and_the_skills_index_
     assert metrics["skills_block_shared"] and metrics["skills_block_ends_at_breakpoint"], metrics
     # 3. No request spends more breakpoints than the provider allows.
     assert max(metrics["breakpoints"]) <= MAX_BREAKPOINTS, metrics
-    # A child stays on the 5m tier under ``cache_ttl: auto`` while its interactive parent is on 1h.
-    assert parent_ttl == "1h" and ttls == ["5m"], (parent_ttl, ttls)
+    # A child reads the parent's tier whatever it is: under ``cache_ttl: auto`` upstream's adaptive
+    # start has an interactive parent on 5m until its first pause (then 1h), and delegate children
+    # never take the upgrade — they stay on the parent's tier at the moment they are spawned.
+    assert parent_ttl in ("5m", "1h"), parent_ttl
+    assert ttls == [parent_ttl], (parent_ttl, ttls)
