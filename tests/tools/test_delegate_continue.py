@@ -6,6 +6,8 @@ Only the model is scripted: registry, child build, store, dispatch and completio
 """
 
 import json
+from pathlib import Path
+import tempfile
 import threading
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -19,6 +21,9 @@ from tests.fixtures.storage_read import conversation, session_row
 from tests.fixtures.storage_seed import seed_session
 from tests.waiting import wait_until
 from tools.process_registry import process_registry
+
+
+
 
 
 @pytest.fixture(autouse=True)
@@ -71,12 +76,37 @@ def _parent(session_id="parent-sess", db=None):
     parent.session_id, parent._delegate_depth, parent._interrupt_requested = session_id, 0, False
     parent.enabled_toolsets, parent.disabled_toolsets = ["terminal", "file", "web"], []
     # One storage handle as the store and its interface: the children's stores open its scope, and the
-    # compression-lineage ownership check reads through it.
-    parent._session_db = parent.persistence = db if db is not None else open_persistence(profile_scope())
+    # compression-lineage ownership check reads through it. Without a caller-supplied handle this is a
+    # throwaway home: ``profile_scope()`` over the ambient profile put a seed inside the checkout
+    # (the conftest guard's ``<cwd>/owned``), and a symbolic profile id is a relative home.
+    parent._session_db = parent.persistence = db if db is not None else open_persistence(_temp_scope())
     seed_session(parent.persistence, session_id, "cli")
     parent._active_children, parent._active_children_lock = [], threading.Lock()
     parent._print_fn = parent.tool_progress_callback = parent.thinking_callback = None
     return parent
+
+
+def _temp_scope():
+    """A fresh home for one store, outside the checkout and the profile tree."""
+    return profile_scope(home=Path(tempfile.mkdtemp(prefix="hermes-delegate-continue-")))
+
+
+def _db_path(parent) -> Path:
+    """The parent's ``state.db``: a Persistence names its profile scope, and the deprecated
+    ``SessionDB`` shim names the file (or the profile dir) it was opened with."""
+    db = parent._session_db
+    scope = getattr(db, "scope", None)
+    key = getattr(scope, "hermes_home_key", None) if scope is not None else None
+    if isinstance(key, (str, Path)):
+        return Path(key) / "state.db"
+    target = getattr(db, "_target", None)
+    if isinstance(target, (str, Path)):
+        target = Path(target)
+        return target if target.name == "state.db" else target / "state.db"
+    directory = getattr(target, "profile_dir", None) if target is not None else None
+    if isinstance(directory, (str, Path)):
+        return Path(directory) / "state.db"
+    return Path(db.db_path)
 
 
 def _completion(delegation_id):

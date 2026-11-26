@@ -21,10 +21,13 @@ from unittest.mock import patch
 import hermes_yaml as yaml
 import pytest
 
+
 from hermes_state import SessionDB
-from tests.tools.test_delegate_continue import _completion, _parent, _ScriptedModel
+from tests.fixtures.storage_seed import seed_session
+from tests.tools.test_delegate_continue import _completion, _db_path, _parent, _ScriptedModel
 from tests.waiting import wait_until
 from tools import delegate_children as dc
+
 
 
 class _KeptModel(_ScriptedModel):
@@ -46,9 +49,10 @@ class _KeptModel(_ScriptedModel):
         def run_conversation(user_message, conversation_history=None, task_id=None, **rest):
             hold, self.hold = self.hold, None
             # The stamp a real child's session row carries (``_build_child_agent``): what resolves a subagent_id.
-            kw["session_db"].create_session(
-                child.session_id, "subagent", parent_session_id=kw.get("parent_session_id"),
-                model_config={"_delegate_from": kw.get("parent_session_id"), "_subagent_id": child._subagent_id})
+            seed_session(kw["session_db"], child.session_id, "subagent",
+                         parent_session_id=kw.get("parent_session_id"),
+                         model_config={"_delegate_from": kw.get("parent_session_id"),
+                                       "_subagent_id": child._subagent_id})
             if hold:
                 hold[0].set()
                 assert hold[1].wait(30)
@@ -92,7 +96,7 @@ def _continue(parent, sid, message):
 
 
 def _kept_rows(parent):
-    conn = sqlite3.connect(parent._session_db.db_path)  # health: allow HX015 -- test reads a temp-home store
+    conn = sqlite3.connect(_db_path(parent))  # health: allow HX015 -- test reads a temp-home store
     conn.row_factory = sqlite3.Row
     try:
         return [dict(r) for r in conn.execute(f"SELECT * FROM {dc.TABLE} ORDER BY created_at")]
@@ -101,7 +105,7 @@ def _kept_rows(parent):
 
 
 def _durable(parent, sid):
-    conn = sqlite3.connect(parent._session_db.db_path)  # health: allow HX015 -- test reads a temp-home store
+    conn = sqlite3.connect(_db_path(parent))  # health: allow HX015 -- test reads a temp-home store
     try:
         row = conn.execute("SELECT state, pinned, record_json FROM resumable_subagents WHERE subagent_id=?",
                            (sid,)).fetchone()
@@ -223,11 +227,11 @@ def test_a_continue_of_a_child_that_was_never_kept_creates_no_kept_row(tmp_path)
         assert cont.get("status") == "dispatched", cont
         done = _completion(cont["delegation_id"])
     assert "children" not in cont and "child_id" not in done["results"][0]
-    assert not os.path.exists(parent._session_db.db_path) or not _table(parent) or _kept_rows(parent) == []
+    assert not os.path.exists(_db_path(parent)) or not _table(parent) or _kept_rows(parent) == []
 
 
 def _table(parent):
-    conn = sqlite3.connect(parent._session_db.db_path)  # health: allow HX015 -- test reads a temp-home store
+    conn = sqlite3.connect(_db_path(parent))  # health: allow HX015 -- test reads a temp-home store
     try:
         return conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (dc.TABLE,)).fetchone() is not None
     finally:
@@ -316,6 +320,9 @@ def routed(tmp_path, monkeypatch):
     _write_profile(coder, host="coder.invalid", model="coder-model", key="coder-key")
     monkeypatch.setenv("HOME", str(tmp_path / "os-home"))
     monkeypatch.setenv("HERMES_HOME", str(launch))
+    # The launch home IS the fake OS home here, and the live-system guard derives its "real" root from
+    # HOME: the fixture owns a throwaway home, so the guard's deny root is this temp tree.
+    monkeypatch.setenv("HERMES_STATE_DB_GUARD_BYPASS", "1")
     monkeypatch.setenv("PROFILE_KEY", "launch-key")
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -443,7 +450,7 @@ def test_a_kept_row_outlives_the_durable_record_and_the_listing_still_calls_it_r
         out, _done = _spawn_kept(parent, "write the parser")
         sid = out["subagent_ids"][0]
         _idle(parent)
-        conn = sqlite3.connect(parent._session_db.db_path)  # health: allow HX015 -- test edits a temp-home store
+        conn = sqlite3.connect(_db_path(parent))  # health: allow HX015 -- test edits a temp-home store
         with conn:
             conn.execute("UPDATE resumable_subagents SET expires_at=? WHERE subagent_id=?", (time.time() - 1, sid))
         conn.close()

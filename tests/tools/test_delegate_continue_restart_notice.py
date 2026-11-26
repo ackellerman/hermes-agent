@@ -14,8 +14,10 @@ from unittest.mock import patch
 
 import pytest
 
-from tests.tools.test_delegate_continue import _parent, _ScriptedModel
+
+from tests.tools.test_delegate_continue import _db_path, _parent, _ScriptedModel
 from tests.tools.test_delegate_resumable_pins import _DEAD_PID, _completions
+
 
 
 @pytest.mark.parametrize("child", ["crashed", "stopped-by-shutdown"])
@@ -32,7 +34,7 @@ def test_the_recovered_notice_text_names_every_continuable_subagent_id(goals, ch
         _completions(units)
     ids = out.get("subagent_ids") or [out["subagent_id"]]
     assert len(ids) == len(goals), out
-    with sqlite3.connect(parent._session_db.db_path) as conn:  # health: allow HX015 -- temp-home store
+    with sqlite3.connect(_db_path(parent)) as conn:  # health: allow HX015 -- temp-home store
         # The owner died before any ledger row turned terminal.
         conn.execute("UPDATE async_delegations SET state='running', owner_pid=?, owner_started_at=NULL, "
                      "result_json=NULL", (_DEAD_PID,))
@@ -44,7 +46,7 @@ def test_the_recovered_notice_text_names_every_continuable_subagent_id(goals, ch
 
     assert ad.recover_abandoned_delegations() == len(units)
 
-    with sqlite3.connect(parent._session_db.db_path) as conn:  # health: allow HX015 -- temp-home store
+    with sqlite3.connect(_db_path(parent)) as conn:  # health: allow HX015 -- temp-home store
         events = [json.loads(raw) for (raw,) in conn.execute("SELECT event_json FROM async_delegations")]
     texts = [format_process_notification(evt) for evt in events]
     for evt, text in zip(events, texts):

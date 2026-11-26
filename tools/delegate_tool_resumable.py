@@ -89,6 +89,12 @@ def _db_path_for(parent_agent: Any = None) -> Any:
     db = getattr(parent_agent, "_session_db", None)
     if isinstance(db, Persistence):
         return db.scope
+    # The deprecated ``hermes_state.SessionDB`` shim carries no ``db_path``; the store it wraps names
+    # its profile scope, which is the same answer (and never the ambient one).
+    wrapped = getattr(db, "_store", None)
+    scope = getattr(wrapped, "scope", None) if wrapped is not None else None
+    if scope is not None:
+        return scope
     path = getattr(db, "db_path", None)
     if isinstance(path, (str, Path)):
         return Path(path)

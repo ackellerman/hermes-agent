@@ -10,7 +10,10 @@ from unittest.mock import patch
 
 import pytest
 
-from tests.tools.test_delegate_continue import _completion, _parent, _ScriptedModel, _spawn
+
+from tests.fixtures.storage_read import session_row
+from tests.tools.test_delegate_continue import _completion, _db_path, _parent, _ScriptedModel, _spawn
+
 
 
 class _ClosingModel(_ScriptedModel):
@@ -35,7 +38,7 @@ def test_a_continue_that_fails_after_the_build_detaches_and_closes_the_child(fai
         sid, _ = _spawn(parent, "write the parser")
         session_id = model.turns[0]["session_id"]
         assert parent._active_children == []
-        assert parent._session_db.get_session(session_id)["ended_at"] is not None
+        assert session_row(parent.persistence, session_id)["ended_at"] is not None
 
         with patch(failing, side_effect=RuntimeError("boom")):
             out = json.loads(delegate_task(action="continue", subagent_id=sid, message="now add tests",
@@ -46,7 +49,7 @@ def test_a_continue_that_fails_after_the_build_detaches_and_closes_the_child(fai
 
         assert parent._active_children == []  # not left for the parent's interrupt fan-out
         assert rebuilt.close.call_count == 1
-        assert parent._session_db.get_session(session_id)["ended_at"] is not None  # reopened, then ended again
+        assert session_row(parent.persistence, session_id)["ended_at"] is not None  # reopened, then ended again
 
         out = json.loads(delegate_task(action="continue", subagent_id=sid, message="now add tests",
                                        background=True, parent_agent=parent))

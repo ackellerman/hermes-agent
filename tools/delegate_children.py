@@ -294,6 +294,8 @@ def _db_path_of(db: Any) -> Optional[Path]:
     if db is None:
         return None
     scope = getattr(db, "scope", None)
+    if scope is None:  # the deprecated shim: the store it wraps names the profile scope
+        scope = getattr(getattr(db, "_store", None), "scope", None)
     key = getattr(scope, "hermes_home_key", None) if scope is not None else None
     if isinstance(key, (str, Path)):
         return Path(key) / "state.db"

@@ -12,6 +12,13 @@ from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession
 
 
+def _store(store):
+    """The storage interface behind a handle: a deprecated ``SessionDB`` shim wraps one, and these
+    fixtures are handed either. A real store answers itself (and an unbound ``_store`` is never one)."""
+    inner = getattr(store, "_store", None)
+    return inner if inner is not None else store
+
+
 def seed_session(store, session_id, source, *, title=None, pinned=None, archived=None, hidden=None, end_reason=None,
                  origin_json=None, **fields):
     """Create the session row (``fields`` are ``NewSession`` fields; ``origin_json`` text is decoded into ``origin``),
@@ -19,6 +26,7 @@ def seed_session(store, session_id, source, *, title=None, pinned=None, archived
     Pinning unhides a row, so ``hidden`` is set after it. Returns the session id."""
     if origin_json is not None:
         fields["origin"] = json.loads(origin_json)
+    store = _store(store)
     store.sessions.create(NewSession(session_id=session_id, source=source, **fields))
     if title is not None:
         store.sessions.set_title(session_id, title)
@@ -37,11 +45,13 @@ def seed_messages(store, session_id, *messages):
     """Append each message dict in order, one row each, through ``messages.append``. A dict carries the live message
     keys ``NewMessage.from_live`` reads (``role``, ``content``, ``tool_calls``, ``_compressed_summary``...). Returns the
     row ids."""
+    store = _store(store)
     return [store.messages.append(session_id, NewMessage.from_live(message)) for message in messages]
 
 
 def settle_claim(store, claimed, outcome="completed", result=None):
     """Settle the admission ``admissions.claim`` returned, under the epoch that claimed it; returns the settled record."""
+    store = _store(store)
     return store.admissions.settle(epoch=claimed.owner_epoch, admission_id=claimed.admission_id,
                                    generation=claimed.generation, outcome=outcome, result=result)
 
@@ -51,6 +61,7 @@ def seed_admission(store, session_id, request_id, status="queued", outcome=None,
     as admitted, ``started`` claimed, ``terminal`` settled with *outcome*, ``unknown`` claimed and then marked by a
     later epoch's boot recovery. The session holds no other queued, started or unknown admission. Returns the
     admission id."""
+    store = _store(store)
     epoch = store.runtime.begin_epoch(instance_id=f"seed:{request_id}")
     record, _created = store.admissions.admit(epoch=epoch, principal_id=principal_id, session_id=session_id,
                                                request_id=request_id, payload={"text": request_id})
@@ -74,3 +85,5 @@ def seed_usage(store, session_id, **counts):
     store.usage.queue_usage(session_id, UsageDelta(tokens=tokens, route=BillingRoute(**route) if route["model"] else None,
                                                    **counts))
     store.usage.flush_usage()
+
+    store = _store(store)
