@@ -6,19 +6,23 @@ from pathlib import Path
 logger = logging.getLogger("gateway.run")
 
 
-def _served_names(config) -> set:
+def _served_homes(config) -> dict:
+    """``{normalized name: runtime home}`` for the seats this gateway serves."""
     from gateway.run import _multiplex_profile_homes
-    return {name for name, _home in _multiplex_profile_homes(config)}
+    from hermes_cli.profiles import normalize_profile_name
+    return {normalize_profile_name(name): Path(home) for name, home in _multiplex_profile_homes(config)}
 
 
 def resolve_profile_home_for_source(runner, source) -> Path:
     """The pinned identity's runtime home, else ``source.profile``, then
     ``_profile_name_for_source`` (sources bypassing ``build_source``), then the active profile.
 
-    Under multiplexing an explicitly named profile that is missing, not served (parked) or
-    unresolvable raises ``ProfileRouteRejected``: the launch home is another profile, with its own
-    config, memory and secrets (#154610). Only the no-profile case and single-profile gateways
-    keep the launch-home fallback."""
+    Under multiplexing an explicitly named profile that the gateway does not serve (parked, dropped
+    from the reservation) or cannot resolve raises ``ProfileRouteRejected``: the launch home is
+    another profile, with its own config, memory and secrets (#154610). One it does serve resolves
+    to the runtime home the reservation names, wherever that home sits — a seat home outside
+    ``<HERMES_HOME>/profiles/`` is served like any other, and a vanished one is not re-created here.
+    Only the no-profile case and single-profile gateways keep the launch-home fallback."""
     from gateway.profile_routing import ProfileRouteRejected
     from gateway.session_identity import identity_of
     from hermes_cli.profiles import (
@@ -37,11 +41,18 @@ def resolve_profile_home_for_source(runner, source) -> Path:
         if not name:
             name = get_active_profile_name() or "default"
         profile_dir = get_profile_dir(name)
-        if explicit_profile and multiplexed and (
-                not profile_exists(name) or normalize_profile_name(name) not in _served_names(config)):
+        served_home = None
+        if explicit_profile and multiplexed:
+            served_home = _served_homes(config).get(normalize_profile_name(name))
+        if explicit_profile and multiplexed and served_home is None:
             logger.warning("Refusing source %s/%s: profile %r is not served by this gateway",
                            *where, explicit_profile)
             raise ProfileRouteRejected(explicit_profile, explicit_profile)
+        if served_home is not None:
+            # A multiplex seat is served from the runtime home the reservation names, which need not
+            # sit under <HERMES_HOME>/profiles/ (a custom home); a seat whose home is gone stays served
+            # (its dirs are never re-created) until the reconcile drops it from the reservation.
+            return Path(served_home)
         if explicit_profile and not profile_exists(name):
             logger.warning(
                 "Profile %r does not exist for source %s/%s (guild_id=%s), "

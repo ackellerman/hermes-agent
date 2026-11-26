@@ -178,6 +178,28 @@ async def test_B1_a_missing_seat_home_is_never_re_created_and_does_not_stop_the_
     assert tars  # held, in memory, just not listed anywhere
 
 
+# --- B1: a seat is served from its runtime home, and only the reservation decides -------------------------
+
+
+def test_B1_a_seat_is_served_from_the_runtime_home_the_reservation_names(clock, monkeypatch, tmp_path):
+    runner, main, homes = _multiseat(clock, tmp_path, monkeypatch)
+    ev = _seat_event("boba", BOT_A)
+    assert runner._resolve_profile_home_for_source(ev.source) == homes["boba"]
+    assert not (main / "profiles" / "boba").exists()  # the launch profile root holds no such profile
+
+
+def test_B1_a_profile_the_reservation_does_not_serve_is_refused_even_with_a_home_under_profiles(
+        clock, monkeypatch, tmp_path):
+    from gateway.profile_routing import ProfileRouteRejected
+    runner, main, homes = _multiseat(clock, tmp_path, monkeypatch)
+    parked = main / "profiles" / "tars"
+    parked.mkdir(parents=True)
+    (parked / "config.yaml").write_text("{}\n", encoding="utf-8")  # a live profile the reservation dropped
+    runner.config._runtime_profile_homes = [("boba", homes["boba"])]
+    with pytest.raises(ProfileRouteRejected):
+        runner._resolve_profile_home_for_source(_seat_event("tars", BOT_A).source)
+
+
 # --- N1: the claim is inside the turn's try -----------------------------------------------------------------------
 
 
