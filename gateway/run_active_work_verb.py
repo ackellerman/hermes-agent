@@ -1,9 +1,9 @@
 """``active-work`` control verb: what a stop/restart of this gateway would interrupt, answered live.
 
-``gateway_state.json`` names each unit only while draining, so a CLI asking "may I stop this
-gateway?" reads the running process instead. The verb answers with the same units the drain report
-publishes — chat turns, cron runs, managed turns, api/deferred work and one ``delegation`` unit per
-live background ``delegate_task`` child — and an ``active_agents`` total that counts them all.
+``gateway_state.json`` names each unit only while draining and its ``active_agents`` total leaves out
+async delegations, so a CLI asking "may I stop this gateway?" could not see a background subagent
+that ``stop()`` interrupts (``tools.async_delegation.interrupt_all``). The verb answers from the
+running process instead: the same units the drain report publishes, every live delegation included.
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ def active_work_verb(runner, loop) -> Callable[[], dict[str, Any]]:
             # Everything that reads live authority state runs here, on the loop: a read on the socket
             # thread can race a worker being added and raise, and an error reads as "no work".
             try:
-                units = list(runner._describe_active_work())
+                units = list(runner._describe_active_work())  # delegations included (restart_when_idle)
                 if scoped:
                     units = _profile_units(runner, profile, units)
                     box.append({"active_agents": len(units), "active_work": units, "profile": profile})

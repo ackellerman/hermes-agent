@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from hermes_constants import get_hermes_home
-from utils import atomic_json_write, base_url_hostname
+from utils import atomic_json_write, base_url_host_matches, base_url_hostname
 from agent.secret_scope import get_secret as _get_secret
 
 logger = logging.getLogger(__name__)
@@ -718,18 +718,12 @@ def resolve_anthropic_token(*, model: Optional[str] = None) -> Optional[str]:
     )
 
 
-def anthropic_model_bench_until(model: Optional[str]) -> Optional[float]:
-    """Epoch second the pool's cooldown on *model* lifts for the token a model-less resolve returns, or ``None``
-    when that token is not benched for it (or there is no token). Read-only."""
-    token = resolve_anthropic_token() if model else None
-    if not token:
-        return None
-    try:
-        from agent.credential_pool import load_pool
-        return load_pool("anthropic").token_blocked_until(token, model=model)
-    except Exception:
-        logger.debug("Failed to read Anthropic model cooldown", exc_info=True)
-        return None
+def native_anthropic_fallback_token(base_url: Any, *, model: Optional[str] = None) -> str:
+    """``resolve_anthropic_token()`` for a native-anthropic route that has no key of its own, except
+    at an Azure Foundry host: it rejects Claude Code OAuth tokens and must get its Azure key (#154242)."""
+    if base_url_host_matches(str(base_url or ""), "azure.com"):
+        return ""
+    return resolve_anthropic_token(model=model) or ""
 
 
 def run_oauth_setup_token() -> Optional[str]:

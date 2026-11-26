@@ -1,4 +1,4 @@
-"""Local-STT lifecycle for the desktop voice-input path: warm-up leases.
+"""Local-STT warm-up for the desktop voice-input path.
 
 Desktop voice transcription (``POST /api/audio/transcribe``) blocks until the
 configured STT engine answers inside the renderer's timeout floor (180s for a
@@ -8,19 +8,16 @@ first-use faster-whisper download + model load, or a reload after
 that alone can exceed the floor, so every attempt times out while the engine
 itself is healthy (issue #105955).
 
-Every surface that is about to need speech-to-text holds a *lease* here while
-it does (the desktop acquires when the mic opens, releases after the
-transcript settles). Acquiring pre-loads the configured local model into the
-exact singleton slot transcription reads, so the bill is paid while the user
-is still speaking instead of inside the transcription request's timeout.
+When the desktop mic opens, warm-up pre-loads the configured local model into
+the exact singleton slot transcription reads, so the bill is paid while the
+user is still speaking instead of inside the transcription request's timeout.
 
-Mirrors :mod:`tools.tts_tool_lifecycle` with one deliberate divergence:
-releasing the last lease does NOT unload the model. The cached local model is
-shared with the gateway/CLI/Telegram surfaces in the same backend process —
-one surface's "mic closed" must not evict an engine another surface is about
-to use. Eviction stays governed by ``stt.local.unload_after_idle_seconds``,
-and warming touches the idle timer so a just-warmed model is never
-instantly eligible for unload.
+Unlike :mod:`tools.tts_tool_lifecycle`, nothing here ever unloads the model.
+The cached local model is shared with the gateway/CLI/Telegram surfaces in the
+same backend process, so one surface's "mic closed" must not evict an engine
+another surface is about to use. Eviction stays governed by
+``stt.local.unload_after_idle_seconds``, and warming touches the idle timer so
+a just-warmed model is never instantly eligible for unload.
 """
 
 from __future__ import annotations

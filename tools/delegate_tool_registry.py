@@ -139,6 +139,7 @@ def interrupt_subagent(subagent_id: str) -> bool:
     agent = record.get("agent") if record else None
     if agent is None:
         return False
+    agent._delegate_stop_requested = True  # read where a run that never started settles its record
     try:
         return bool(request_hard_interrupt(agent, f"Interrupted via TUI ({subagent_id})"))
     except Exception as exc:
@@ -264,14 +265,14 @@ def _is_descendant_of(child_agent: Any, parent_agent: Any, max_hops: int = 8) ->
 _CONTROL_ACTIONS = frozenset({"list", "steer", "stop"})
 
 def _resolve_session_lineage(session_id: Optional[str], parent_agent: Any) -> str:
-    """Tip of a session id's compression lineage via the parent's live SessionDB (best-effort; input unchanged when
+    """Tip of a session id's compression lineage via the parent's storage handle (best-effort; input unchanged when
     unavailable) so a delegation dispatched before a compression rotation still matches the rotated parent."""
     sid = str(session_id or "")
-    db = getattr(parent_agent, "_session_db", None)
-    if not sid or db is None:
+    persistence = getattr(parent_agent, "persistence", None)
+    if not sid or persistence is None:
         return sid
     try:
-        resolved = db.resolve_resume_session_id(sid)
+        resolved = persistence.lineage.resolve_resume_target(sid)
         return str(resolved) if resolved else sid
     except Exception:
         return sid
@@ -344,6 +345,9 @@ def _list_payload(parent_agent: Any, *, scope: Optional[str] = None, query: Opti
             "accepting_steer": bool(r.get("accepting_steer", False)),
             "live_transcript": getattr(r.get("agent"), "_live_transcript_path", None),
         })
+    from tools.delegate_tool_auto_resume import waiting_entries
+    live = {e["subagent_id"] for e in entries}
+    entries += [w for w in waiting_entries(parent_agent) if w["subagent_id"] not in live]
     scope_name = "profile" if scope == "profile" else "session"
     children: list[dict[str, Any]] = []
     others: list[dict[str, Any]] = []
@@ -496,6 +500,16 @@ def _handle_control_action(action: str, subagent_id: Optional[str], message: Opt
             )
         with _active_subagents_lock:
             record = _active_subagents.get(sid)
+        if record is None and action == "stop":
+            from tools.delegate_tool_auto_resume import dismiss
+            dismissed = dismiss(parent_agent, sid)
+            if dismissed == "dismissed":  # not running, waiting to resume: it never resumes, its pin is released
+                return json.dumps({"action": "stop", "subagent_id": sid, "status": "dismissed",
+                                   "note": "It will not resume automatically; its worktree is no longer kept."})
+            if dismissed == "recorded":  # this conversation's own continue holds it and has not started it yet
+                return json.dumps({"action": "stop", "subagent_id": sid, "status": "stop_recorded",
+                                   "note": "Your continue of it is starting: if that continue is refused it ends "
+                                           "stopped and never resumes automatically; if it starts, stop it again."})
         if record is None or not _owns_subagent_record(record, parent_agent):
             return _no_live_subagent_error(sid)
     if action == "steer" and not (message or "").strip():
