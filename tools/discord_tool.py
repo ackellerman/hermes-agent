@@ -405,6 +405,11 @@ def _create_thread(
     it, and a thread starts with the bot as its only member — so a thread
     created for a user must add them explicitly or they never see it.
     """
+    _validate_snowflake(channel_id, "channel_id")
+    if message_id:
+        _validate_snowflake(message_id, "message_id")  # it becomes a URL path segment
+    if user_id:
+        _validate_snowflake(user_id, "user_id")
     if message_id:
         # Create thread from an existing message — no pre-fetch needed.
         path = f"/channels/{channel_id}/messages/{message_id}/threads"
