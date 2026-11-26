@@ -506,11 +506,11 @@ async def stt_lease(payload: STTLeaseRequest, profile: Optional[str] = None):
         raise HTTPException(status_code=400, detail="lease is required")
 
     def _apply():
-        from tools.stt_lease import warm_stt_provider
+        from tools.stt_lease import acquire_stt_lease, release_stt_lease
         if not payload.active:
-            return {}
+            return release_stt_lease(lease)
         with _config_profile_scope(profile):
-            return warm_stt_provider()
+            return acquire_stt_lease(lease)
 
     try:
         result = await asyncio.to_thread(_apply)

@@ -50,11 +50,13 @@ def client(monkeypatch, isolated_profiles):
 
 @pytest.fixture(autouse=True)
 def _clean_stt_state():
-    from tools import transcription_tools
+    from tools import stt_lease, transcription_tools
 
+    stt_lease._reset_stt_leases_for_tests()
     saved_model, saved_name = transcription_tools._local_model, transcription_tools._local_model_name
     transcription_tools._local_model, transcription_tools._local_model_name = None, None
     yield
+    stt_lease._reset_stt_leases_for_tests()
     transcription_tools._local_model, transcription_tools._local_model_name = saved_model, saved_name
 
 
@@ -116,7 +118,8 @@ def test_inactive_releases_without_unloading(client, monkeypatch):
     warmed = []
     monkeypatch.setattr(
         stt_lease, "warm_stt_provider",
-        lambda cfg=None, provider=None, install=True: {"action": "noop", "warmed": False, "provider": "openai"}
+        lambda cfg=None, provider=None, install=True: warmed.append(1)
+        or {"action": "noop", "warmed": False, "provider": "openai"}
     )
     client.post("/api/audio/stt-lease", json={"lease": "desktop:voice-input:a", "active": True})
     client.post("/api/audio/stt-lease", json={"lease": "desktop:voice-input:b", "active": True})
@@ -126,10 +129,13 @@ def test_inactive_releases_without_unloading(client, monkeypatch):
     sentinel = object()
     transcription_tools._local_model, transcription_tools._local_model_name = sentinel, "tiny"
 
-    for name in ("desktop:voice-input:a", "desktop:voice-input:b"):
+    for name, remaining in (("desktop:voice-input:a", 1), ("desktop:voice-input:b", 0)):
         resp = client.post("/api/audio/stt-lease", json={"lease": name, "active": False})
         assert resp.status_code == 200
-        assert resp.json() == {"ok": True, "lease": name, "active": False}
+        body = resp.json()
+        assert {k: body[k] for k in ("ok", "lease", "active")} == {"ok": True, "lease": name, "active": False}
+        # A release answers with the holder count the lease registry kept (desktop surfaces read it).
+        assert body["leases"] == remaining
         assert transcription_tools._local_model is sentinel
     assert warmed == [1, 1]
 
