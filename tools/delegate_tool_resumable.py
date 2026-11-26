@@ -513,24 +513,40 @@ def record_stop(run: Any, entry: Optional[dict[str, Any]]) -> None:
 
 
 def _finish(ledger, sid: str, record: dict[str, Any], entry: dict[str, Any], cause: Optional[str], *,
-            cwd: Optional[str], expected: Any, pins: Optional[list[str]] = None) -> bool:
+            cwd: Optional[str], expected: Any, pins: Optional[list[str]] = None,
+            stamp_stopped: bool = True) -> bool:
     """Write the stopped record while the row is still *expected*, with the limits in the same write; False when it
-    moved. *pins*: its pin paths computed before the write (git probes take seconds; no write may wait on them)."""
-    document, columns = _stopped(record, entry, cause, cwd=cwd, pins=pins)
+    moved. *pins*: its pin paths computed before the write (git probes take seconds; no write may wait on them).
+    *stamp_stopped*: False for a caller finishing a run that ended earlier (boot recovery, the dead-owner reclaim)."""
+    document, columns = _stopped(record, entry, cause, cwd=cwd, pins=pins, stamp_stopped=stamp_stopped)
     return _upsert(ledger, sid, document, **columns, expected=expected, limits=_limits())
 
 
 def _stopped(record: dict[str, Any], entry: dict[str, Any], cause: Optional[str], *, cwd: Optional[str],
-             pins: Optional[list[str]] = None) -> tuple[dict[str, Any], dict[str, Any]]:
-    """``(record, columns)`` of the stopped record ``_upsert`` writes."""
+             pins: Optional[list[str]] = None, stamp_stopped: bool = True) -> tuple[dict[str, Any], dict[str, Any]]:
+    """``(record, columns)`` of the stopped record ``_upsert`` writes.
+
+    *stamp_stopped*: False for a caller finishing a run that ended earlier (boot recovery, the dead-owner reclaim).
+    Such a record carries no ``stopped_at`` (and no run length): the child did not stop now, and a ``stopped_at``
+    taken at boot would make a long-dead child read as just stopped to the resume window. Its idle age is then the
+    session's ``ended_at``, or nothing (the window refuses)."""
     ttl, _cap = _settings()
     state, mode, next_at = classify(entry, cause)
+    started_at = record.get("run_started_at")
     record = {**record, "cwd": cwd or record.get("cwd"), "outcome": entry.get("status"), "resume_mode": mode,
               "next_attempt_at": next_at, "failure_reason": entry.get("failure_reason"),
-              "failure_resets_at": entry.get("failure_resets_at"), "usage_limit": entry.get("usage_limit"),
-              "stopped_at": time.time()}
-    if state == "resumable" and not record.get("auto_first_stopped_at"):
-        record["auto_first_stopped_at"] = record["stopped_at"]
+              "failure_resets_at": entry.get("failure_resets_at"), "usage_limit": entry.get("usage_limit")}
+    if stamp_stopped:
+        record["stopped_at"] = time.time()
+        # The run's length, for the listing and for a caller judging a resume: None without its start.
+        record["last_run_seconds"] = (record["stopped_at"] - float(started_at)
+                                      if isinstance(started_at, (int, float))
+                                      and not isinstance(started_at, bool) else None)
+        if state == "resumable" and not record.get("auto_first_stopped_at"):
+            record["auto_first_stopped_at"] = record["stopped_at"]
+    else:
+        record.pop("stopped_at", None)  # a run that ended hours ago did not stop now
+        record["last_run_seconds"] = None  # ... and how long it ran is not known either
     if isinstance(entry.get("worktree"), dict):
         record["worktree"] = {**(record.get("worktree") or {}), **entry["worktree"]}
     record["pin_paths"] = (_pin_paths(record) if pins is None else pins) if state == "resumable" else []
@@ -592,7 +608,7 @@ def recovered_records(plan: dict[str, tuple[Any, Any, list[str], Any]]) -> dict[
         if record is None:
             continue
         entry, cause = _abandoned_entry(record)
-        document, columns = _stopped(record, entry, cause, cwd=record.get("cwd"), pins=pins)
+        document, columns = _stopped(record, entry, cause, cwd=record.get("cwd"), pins=pins, stamp_stopped=False)
         out[sid] = (record, (document, columns))
     return out
 
@@ -646,7 +662,8 @@ def _reclaim_dead_owner(path: Any, sid: str, record: dict[str, Any]) -> Optional
             if current is None:
                 return None
             entry, cause = _abandoned_entry(current)
-            if _finish(ledger, sid, current, entry, cause, cwd=current.get("cwd"), pins=pins, expected=stored):
+            if _finish(ledger, sid, current, entry, cause, cwd=current.get("cwd"), pins=pins, expected=stored,
+                       stamp_stopped=False):
                 return _row(ledger, sid)
         return None
     return _write(path, _do)
