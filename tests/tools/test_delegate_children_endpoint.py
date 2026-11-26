@@ -14,6 +14,9 @@ from tests.tools.test_delegate_children import _child, _child_session, _finish, 
 from tools import delegate_children as dc
 from tools.delegate_tool_resumable import endpoint_identity
 
+# A symbolic profile id is a relative home: keep any seed out of the checkout (conftest's guard).
+pytestmark = pytest.mark.usefixtures("authority_cwd_in_tmp")
+
 _URL = "https://svc-user:pw-USERINFO@gateway.example.invalid/v1?api-key=QUERYSECRET"
 
 
