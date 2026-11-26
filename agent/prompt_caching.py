@@ -570,15 +570,33 @@ def apply_anthropic_cache_control(
 
     non_sys = [i for i, m in enumerate(messages) if m.get("role") != "system"
                and _can_carry_marker(m, native_anthropic=native_anthropic, tool_part_markers=tool_part_markers)]
+    anchor = _cache_anchor_index(messages, non_sys)
     breakpoints_used = 0
     if messages[0].get("role") == "system":
         messages[0] = copy.deepcopy(messages[0])
-        # The session-prompt boundary takes the breakpoint a first call has spare (it has a single
-        # message to mark): that write is what lets a session with a different tail read the index.
-        breakpoints_used = _apply_system_cache_markers(
-            messages[0], marker, static_system_prefix, native_anthropic=native_anthropic,
-            session_system_prompt=session_system_prompt, mark_session_end=len(non_sys) < 2)
-    for idx in non_sys[-(4 - breakpoints_used):]:
+        if anchor is not None:
+            # The block takes the system prompt's spare slot: mark the prompt as ONE block at its
+            # end (never split across the static/session/ephemeral tiers), so the anchor and one
+            # end-of-turn marker each fit inside the four.
+            breakpoints_used = _apply_system_cache_markers(
+                messages[0], marker, None, native_anthropic=native_anthropic,
+                mark_suffix=False, fallback_to_whole=True)
+        else:
+            # The session-prompt boundary takes the breakpoint a first call has spare (it has a single
+            # message to mark): that write is what lets a session with a different tail read the index.
+            breakpoints_used = _apply_system_cache_markers(
+                messages[0], marker, static_system_prefix, native_anthropic=native_anthropic,
+                session_system_prompt=session_system_prompt, mark_session_end=len(non_sys) < 2)
+    tail = non_sys
+    if anchor is not None:
+        # The newest registered block's own message takes a breakpoint; only messages AFTER it are
+        # cacheable tail (a message before it would be re-read with the block anyway).
+        messages[anchor] = copy.deepcopy(messages[anchor])
+        _apply_cache_marker(messages[anchor], marker, native_anthropic=native_anthropic,
+                            tool_part_markers=tool_part_markers)
+        breakpoints_used += 1
+        tail = [idx for idx in non_sys if idx > anchor]
+    for idx in tail[-(4 - breakpoints_used):]:
         messages[idx] = copy.deepcopy(messages[idx])
         _apply_cache_marker(messages[idx], marker, native_anthropic=native_anthropic, tool_part_markers=tool_part_markers)
     _split_unmarked_scaffolds(messages)
