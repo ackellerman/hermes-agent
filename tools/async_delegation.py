@@ -12,6 +12,8 @@ from __future__ import annotations
 import collections
 import contextvars
 import logging
+import sqlite3
+from contextlib import closing
 import os
 import threading
 import time
@@ -265,7 +267,7 @@ def recover_abandoned_delegations() -> int:
     # is still the one read here.
     with _ledger_reader() as reader:
         recovered = recovered_records(recovery_plan(reader.coordination.list_inflight_subagents(), alive))
-        recoveries, promised = _recoveries(reader.coordination, alive, recovered)
+        recoveries, promised = _recoveries(reader.coordination, alive, recovered, _kept_orphan_note)
     if not (recoveries or recovered):
         return 0
     with _DB_LOCK, _ledger() as store:
@@ -273,7 +275,21 @@ def recover_abandoned_delegations() -> int:
             recoveries=recoveries, subagent_recoveries=subagent_recoveries(recovered, promised), limits=_limits())
 
 
-def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str, Any]) -> tuple[list[Any], set[str]]:
+def _kept_orphan_note(delegation_id: str, task_indexes: Any) -> Optional[str]:
+    """``tools.delegate_children``'s idle-orphaned line for the unit's kept children; None when none are kept."""
+    try:
+        from persistence_assembly import _state_db
+        from tools.delegate_children import orphaned_unit_note
+        with closing(sqlite3.connect(_state_db(_scope()))) as conn:  # health: allow HX015 -- the ledger's own store
+            return orphaned_unit_note(conn, delegation_id, task_indexes)
+    except Exception:
+        logger.debug("Async delegation %s: kept-children check failed", delegation_id, exc_info=True)
+        return None
+
+
+def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str, Any],
+               kept_note: Optional[Callable[[str, Any], Optional[str]]] = None
+               ) -> tuple[list[Any], set[str]]:
     """``(recoveries, promised ids)``: the ``unknown`` outcome of every ``running`` unit whose owner
     is gone, and the subagents among *recovered* the scheduler will report on (``boot_notice``)."""
     from persistence import DelegationId
@@ -293,6 +309,8 @@ def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str, 
             done = sum(1 for r in recovered_results if r.get("status") != "unknown")
             error = (f"Delegation owner exited before the unit finished; {done}/{len(recovered_results)} child "
                      "results were recorded and are included below, the rest are unknown.")
+        if kept_note and (note := kept_note(delegation_id, task.get("task_indexes"))):
+            error = f"{error} {note}"
         diagnostics = {"last_known_status": last_state, "task_transcripts": task.get("task_transcripts") or {}}
         # Verbatim transcript tails + a git snapshot of the owner's cwd, so the parent can
         # continue or re-dispatch from the event alone instead of opening files (#116000).

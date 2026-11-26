@@ -21,6 +21,7 @@ from .._holder import StoreHolder
 from .._schema_ddl import FTS_STORAGE_VERSION, SCHEMA_VERSION
 from ..conversation._store.rules import EPOCH_MAX, EPOCH_MIN
 from ..gateway._delivery_ledger import _ensure_obligations_table
+from tools.delegate_children import ensure_table as _ensure_delegate_children_table
 from ..gateway._routes import apply_telegram_topic_migration
 from .._state.repair import _db_opens_cleanly
 
@@ -38,6 +39,9 @@ _TOPIC_TABLES = ("telegram_dm_topic_mode", "telegram_dm_topic_bindings")
 # don't silently vanish from a "complete" salvage. Register new lazy tables HERE, not as ``if table ==``.
 _AUXILIARY_TABLE_SCHEMAS: dict[str, Callable[[sqlite3.Connection], None]] = {
     "delivery_obligations": _ensure_obligations_table,
+    # The delegation tool's kept-children table: written lazily on the first kept child, and read by the
+    # prune guards, so a salvaged store must carry it or a kept child's transcript loses its protection.
+    "delegate_children": _ensure_delegate_children_table,
 }
 _AUXILIARY_TABLES = tuple(_AUXILIARY_TABLE_SCHEMAS)
 # Salvage is a transcript output, not a runnable clone of accepted work. Copying

@@ -51,6 +51,10 @@ class _StoreHandle:
     def _read_one(self, sql, params=()):
         return self._store.holder()._read_one(sql, params)
 
+    def _kept_children_sql(self):
+        sqls = self._store.maintenance._kept_children_sqls()
+        return sqls[0]
+
     def list_prune_candidates(self, older_than_days=None, source=None, **filters):
         from persistence.housekeeping.maintenance import PruneCriteria
         whole_lineages = bool(filters.pop("whole_lineages", False))
@@ -170,8 +174,8 @@ def test_schema_created_on_first_use_through_the_parents_db_path(db):
 
 def test_schema_current_v32_state_db_gains_the_table_without_a_version_bump(tmp_path):
     from hermes_state import SessionDB
-    from hermes_state_common import SCHEMA_VERSION
-    assert SCHEMA_VERSION == 32
+    from persistence.sqlite._schema_ddl import SCHEMA_VERSION
+    assert SCHEMA_VERSION >= 32  # the kept table is lazy: it never adds a schema bump
     path = tmp_path / "state.db"
     seed = _open(path)
     seed.create_session("parent", source="desktop")
@@ -375,7 +379,8 @@ def test_keep_subagent_lifecycle_launch_writes_no_row(db, monkeypatch):
         return child
 
     monkeypatch.setattr(delegate_tool, "_build_child_preserving_parent_tools", fake_build)
-    monkeypatch.setattr(delegate_tool, "_resolve_delegation_credentials", lambda *a, **k: {
+    from tools import delegate_tool_routes
+    monkeypatch.setattr(delegate_tool_routes, "_resolve_delegation_credentials", lambda *a, **k: {
         "model": "m", "provider": None, "base_url": None, "api_key": None, "api_mode": None})
     monkeypatch.setattr(sl, "_EXECUTOR", SimpleNamespace(submit=lambda *a, **k: Future()))
     sl.SubagentLifecycleService(lambda: parent).launch({"goal": "plugin work"})
@@ -537,9 +542,10 @@ def test_fence_stale_verdict_keeps_a_live_worker_running_until_it_exits(db, monk
         assert dc.note_spawn(parent, child, goal="g", context=None, toolsets=None, role="leaf", model=None)
     child._subagent_id = None  # keep the live registry out of this test
     monkeypatch.setattr(dc, "HEARTBEAT_INTERVAL_S", 0.02)
-    monkeypatch.setattr(delegate_tool, "_HEARTBEAT_INTERVAL", 0.01)
-    monkeypatch.setattr(delegate_tool, "_HEARTBEAT_STALE_CYCLES_IDLE", 2)
-    monkeypatch.setattr(delegate_tool, "_STALE_RESULT_GRACE_SECONDS", 0.05)
+    from tools import delegate_tool_child_run as child_run
+    monkeypatch.setattr(child_run, "_HEARTBEAT_INTERVAL", 0.01)
+    monkeypatch.setattr(child_run, "_HEARTBEAT_STALE_CYCLES_IDLE", 2)
+    monkeypatch.setattr(child_run, "_STALE_RESULT_GRACE_SECONDS", 0.05)
     monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: None)
     monkeypatch.setattr(delegate_tool, "_get_worktree_isolation", lambda: False)
     valve = threading.Timer(30.0, child.release.set)
@@ -817,7 +823,7 @@ def _prune_all(db):
 def test_prune_spares_a_kept_childs_sessions_and_continuation(db, monkeypatch):
     monkeypatch.setattr(dc, "_delegation_cfg", dict)
     _old_lineage(db)
-    candidates = {r["id"] for r in db.list_prune_candidates(older_than_days=None, whole_lineages=True,
+    candidates = {r.id for r in db.list_prune_candidates(older_than_days=None, whole_lineages=True,
                                                             last_active_before=time.time() + 60)}
     # r4/D-003: the delegating parent is on the child's ownership chain, so the dry run spares it too.
     assert {"kid-1", "kid-2", "parent"}.isdisjoint(candidates) and "loose" in candidates
@@ -876,7 +882,7 @@ def test_prune_manual_hermes_sessions_prune_spares_kept_children(tmp_path, monke
         conn.close()
         monkeypatch.setattr(sessions_cmd, "_sessions_dir", lambda: tmp_path / "sessions")
         args = argparse.Namespace(yes=True, dry_run=False)
-        assert sessions_cmd._cmd_prune_or_archive(handle, args, "prune") is None
+        assert sessions_cmd._cmd_prune_or_archive(args, "prune", persistence=handle) is None
         out = capsys.readouterr().out
         assert "Pruned" in out
         assert handle.get_session("kid-1") is not None and handle.get_session("kid-2") is not None
@@ -1626,7 +1632,7 @@ def test_prune_chain_is_honoured_by_the_manual_and_the_auto_maintenance_paths(tm
         else:
             monkeypatch.setattr(sessions_cmd, "_sessions_dir", lambda: tmp_path / "sessions")
             assert sessions_cmd._cmd_prune_or_archive(
-                handle, argparse.Namespace(yes=True, dry_run=False), "prune") is None
+                argparse.Namespace(yes=True, dry_run=False), "prune", persistence=handle) is None
             assert "Pruned" in capsys.readouterr().out
         for sid in ("conv-0", "conv-1", "kid-1"):
             assert handle.get_session(sid) is not None, sid
