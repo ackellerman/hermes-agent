@@ -718,6 +718,20 @@ def resolve_anthropic_token(*, model: Optional[str] = None) -> Optional[str]:
     )
 
 
+def anthropic_model_bench_until(model: Optional[str]) -> Optional[float]:
+    """Epoch second the pool's cooldown on *model* lifts for the token a model-less resolve returns, or ``None``
+    when that token is not benched for it (or there is no token). Read-only."""
+    token = resolve_anthropic_token() if model else None
+    if not token:
+        return None
+    try:
+        from agent.credential_pool import load_pool
+        return load_pool("anthropic").token_blocked_until(token, model=model)
+    except Exception:
+        logger.debug("Failed to read Anthropic model cooldown", exc_info=True)
+        return None
+
+
 def native_anthropic_fallback_token(base_url: Any, *, model: Optional[str] = None) -> str:
     """``resolve_anthropic_token()`` for a native-anthropic route that has no key of its own, except
     at an Azure Foundry host: it rejects Claude Code OAuth tokens and must get its Azure key (#154242)."""

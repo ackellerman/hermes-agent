@@ -429,10 +429,11 @@ def _anthropic_token_or_raise(*, model: str | None = None) -> str:
     if not token:
         # A key the pool benched for *this* model is not a missing credential; telling the
         # user to re-authenticate would send them chasing a cooldown that lifts on its own.
+        # The refusal carries the bench's remaining seconds (``retry_after``) and ``retryable``:
+        # a caller that may wait (a profile route inside its ``model_bench_wait_seconds``) reads
+        # them to wait the bench out instead of failing the spawn.
         if model and resolve_anthropic_token():
-            raise AuthError(f"Anthropic credentials are rate-limited for {model}; "
-                            "other Claude models remain available (see `hermes auth list`).",
-                            provider="anthropic", code="model_rate_limited")
+            raise _anthropic_model_benched_error(model)
         raise AuthError(_NO_ANTHROPIC_CREDENTIALS_MSG)
     return token
 
