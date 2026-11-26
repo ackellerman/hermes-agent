@@ -210,7 +210,7 @@ def _resume_window_seconds(profile: Optional[str] = None) -> int:
     A profile whose children keep a 1 h cache gets its own entry, e.g. ``reviewer: 3540``, set only once that
     longer TTL is live.
     """
-    raw = _cfg().get("resume_window_seconds")
+    raw = _load_config().get("resume_window_seconds")
     if raw is None:
         return DEFAULT_RESUME_WINDOW_SECONDS
     if not isinstance(raw, dict):

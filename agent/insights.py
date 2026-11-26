@@ -92,7 +92,10 @@ class InsightsEngine:
             yield self.persistence.usage_analytics
             return
         from persistence_assembly import open_persistence_reader
-        with open_persistence_reader(Path(self.db.db_path)) as reader:
+        scope = getattr(self.db, "scope", None)
+        key = getattr(scope, "hermes_home_key", None) if scope is not None else None
+        path = Path(key) / "state.db" if isinstance(key, (str, Path)) else Path(self.db.db_path)
+        with open_persistence_reader(path) as reader:
             yield reader.usage_analytics
 
     def generate(self, days: int = 30, source: str | None = None) -> dict[str, Any]:

@@ -8,6 +8,7 @@ them over the ids ``prune_sessions`` and ``prune_empty_ghost_sessions`` return."
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import time
 from dataclasses import asdict
@@ -244,12 +245,19 @@ class SQLiteSessionMaintenance(SessionPortability):
             # archive-only escape hatch must never reach the delete path.
             raise ValueError("prune_sessions() never deletes open sessions: include_open is archive-only")
         where, where_params = _prune_where(older_than_days, source, filters, whole_lineages=True)
+        kept, roots = self._kept_children_sqls()  # built once: the selection AND the parent-sparing step use them
+        if kept:
+            where = f"{where} AND s.id NOT IN ({kept})"
         removed_ids: list[str] = []
         def _do(conn):
             cursor = conn.execute(f"SELECT s.id FROM sessions s WHERE {where}", where_params)
             session_ids = {row["id"] for row in cursor.fetchall()}
             if exclude_active_write_guards:
                 session_ids -= _guarded_ids(holder, conn, session_ids)
+            # A row a retained child still needs keeps its parent: never NULL that link, never delete the
+            # parent out from under it. Run on the selection BEFORE anything is retired, so a spared row is
+            # never fenced as deleted while it survives.
+            session_ids -= self._parents_still_needed(conn, session_ids, kept, roots)
             session_ids = retire_prunable(conn, sorted(session_ids), media_root=media_root)
             prune_retired_tombstones(conn)  # every prune pass also reclaims expired deletion tombstones
             if not session_ids:
@@ -335,10 +343,46 @@ class SQLiteSessionMaintenance(SessionPortability):
 
     # ── selection reads and the idle archive ──────────────────────────────
 
+    def _kept_children_sqls(self) -> tuple[Optional[str], Optional[str]]:
+        """``(kept ids, the retained children's conversation roots)`` from one config/table check, or
+        ``(None, None)`` when ``delegation.keep_protects_transcripts`` is off in the config of the profile
+        that owns this store, or the kept table does not exist (nothing kept). An unreadable config raises:
+        a prune must fail rather than delete kept transcripts."""
+        from tools.delegate_children import (
+            TABLE, kept_conversation_roots_sql, kept_sessions_sql, protects_transcripts_for,
+        )
+        profile_dir = self._store.scope.profile_dir
+        if not protects_transcripts_for(Path(profile_dir) / "state.db"):
+            return None, None
+        if self._store.holder()._read_one(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (TABLE,)) is None:
+            return None, None
+        return kept_sessions_sql(_CONTINUATION_EDGE_SQL), kept_conversation_roots_sql()
+
+    @staticmethod
+    def _parents_still_needed(conn, victims, kept: Optional[str], roots: Optional[str]) -> set[str]:
+        """Victims that a retained row still points at as its stored parent. Deleting one would NULL the
+        link a retained child's ownership proof walks, so such a parent is spared too.
+
+        Seeded only from kept rows that are not conversation roots: a root's own parent (the pre-/reset
+        session, say) sits above the chain walk, which stops at the root, so it is not spared here.
+        ``roots`` is required (not optional): a caller that omits it would silently seed from a root and
+        restore that fail-open."""
+        if not kept or not victims or not roots:
+            return set()
+        not_a_root = f" AND c.id NOT IN ({roots})"
+        return {row[0] for row in conn.execute(
+            f"SELECT DISTINCT c.parent_session_id FROM sessions c WHERE c.id IN ({kept}){not_a_root}"
+            " AND c.parent_session_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(sorted(victims)),)).fetchall()}
+
     def list_prune_candidates(self, older_than_days: Optional[float] = None, source: Optional[str] = None, *,
                               criteria: PruneCriteria = PruneCriteria(), whole_lineages: bool = False,
                               ) -> tuple[PruneCandidate, ...]:
         where, params = _prune_where(older_than_days, source, asdict(criteria), whole_lineages=whole_lineages)
+        kept, _roots = self._kept_children_sqls()
+        if kept:
+            where = f"{where} AND s.id NOT IN ({kept})"
         with translated():
             rows = self._store.holder()._read_all(
                 f"""SELECT s.id, s.source, s.title, s.model, s.started_at,

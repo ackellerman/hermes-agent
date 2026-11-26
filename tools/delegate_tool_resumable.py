@@ -617,6 +617,32 @@ def _reclaim_dead_owner(path: Any, sid: str, record: dict[str, Any]) -> Optional
     return _write(path, _do)
 
 
+# ── reads for the listing ───────────────────────────────────────────────────
+def read_records(parent_agent: Any, subagent_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+    """The durable records for *subagent_ids* in the parent's store, keyed by id and missing ones left out: the
+    reader ``action='list'`` shows each kept child's idle age and last run from, in one short read of the ledger."""
+    ids = [sid for sid in dict.fromkeys(subagent_ids) if sid]
+    if not ids:
+        return {}
+    target = _db_path_for(parent_agent)
+    if target is None:
+        return {}
+    from persistence import ProfileScope
+    from persistence_assembly import open_persistence_reader, profile_scope
+    scope = target if isinstance(target, ProfileScope) else profile_scope(home=Path(target).parent)
+    found: dict[str, dict[str, Any]] = {}
+    try:
+        with open_persistence_reader(scope.profile_dir) as store:
+            ledger = store.coordination
+            for sid in ids:
+                record = _row(ledger, sid)
+                if record is not None:
+                    found[sid] = record
+    except Exception:  # a listing must not fail on an unreadable ledger: missing records just show less
+        logger.debug("resumable subagent records of %s unreadable", scope.profile_dir, exc_info=True)
+    return found
+
+
 # ── continue ───────────────────────────────────────────────────────────────
 def claim(parent_agent: Any, sid: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     """Take a finished child's durable record for ``continue`` (``(record, None)``, or ``(None, error)``). The

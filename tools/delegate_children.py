@@ -285,10 +285,25 @@ def _plain_session_db(db: Any) -> Any:
     return db._db if isinstance(db, AsyncSessionDB) else db
 
 
-def parent_db_path(parent_agent: Any) -> Optional[Path]:
-    """The parent's ``state.db`` path, or None. Concrete str/Path only (a MagicMock is PathLike)."""
-    path = getattr(_plain_session_db(getattr(parent_agent, "_session_db", None)), "db_path", None)
+def _db_path_of(db: Any) -> Optional[Path]:
+    """The ``state.db`` file behind a store handle, or None.
+
+    Upstream's ``Persistence`` names its profile scope (``hermes_home_key`` is the directory the
+    store lives in); the legacy ``SessionDB`` carried ``db_path`` and the shim still answers it for a
+    double that sets one. Concrete str/Path only (a MagicMock is PathLike)."""
+    if db is None:
+        return None
+    scope = getattr(db, "scope", None)
+    key = getattr(scope, "hermes_home_key", None) if scope is not None else None
+    if isinstance(key, (str, Path)):
+        return Path(key) / "state.db"
+    path = getattr(db, "db_path", None)
     return Path(path) if isinstance(path, (str, Path)) else None
+
+
+def parent_db_path(parent_agent: Any) -> Optional[Path]:
+    """The parent's ``state.db`` path, or None."""
+    return _db_path_of(_plain_session_db(getattr(parent_agent, "_session_db", None)))
 
 
 def ensure_table(conn: sqlite3.Connection) -> None:
@@ -315,15 +330,15 @@ def _profile_for(db_path: Path, profile_home: Any = None) -> str:
 
 def runner_record() -> dict[str, Any]:
     """This process as a run's runner: pid, pid namespace and kernel start ticks."""
-    from hermes_state_common import _proc_start_ticks
-    from hermes_state_pidns import pid_namespace_id
+    from persistence.sqlite._state.common import _proc_start_ticks
+    from process_identity import pid_namespace_id
     pid = os.getpid()
     return {"pid": pid, "pidns": pid_namespace_id(), "start_ticks": _proc_start_ticks(pid)}
 
 
 def _runner_checkable(runner: Any) -> bool:
     """Whether *runner*'s liveness can be decided here: a valid pid in our pid namespace with start ticks."""
-    from hermes_state_pidns import persistent_record_pidns_checkable
+    from process_identity import persistent_record_pidns_checkable
     if not isinstance(runner, dict):
         return False
     try:
@@ -355,7 +370,7 @@ def _runner_alive(runner: Any) -> Optional[bool]:
     """True only with positive proof (the pid exists in our pid namespace and its kernel start ticks equal the
     record); False when provably dead or the pid was reused (other start ticks); None when it cannot be checked
     here (foreign pid namespace, no recorded ticks, or the pid's ticks are unreadable)."""
-    from hermes_state_common import _lock_holder_provably_dead, _proc_start_ticks
+    from persistence.sqlite._state.common import _lock_holder_provably_dead, _proc_start_ticks
     if not isinstance(runner, dict):
         return None
     if _lock_holder_provably_dead(runner):
@@ -1169,7 +1184,7 @@ def kept_sessions_sql(continuation_edge_sql: str) -> str:
     NULLing ``parent_session_id``). Protection ends with the row's status: an expired or closed child
     contributes neither set, so the chain it shared becomes prunable again.
     """
-    from hermes_state_common import _sql_json_extract
+    from persistence.sqlite._schema_ddl import _sql_json_extract
     kept_row = _kept_row_sql()
     hop = f"({_sql_json_extract('c.model_config', '$._delegate_from')} = p.id OR ({continuation_edge_sql}))"
     return ("WITH RECURSIVE kept_child(id) AS ("

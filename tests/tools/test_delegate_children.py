@@ -23,11 +23,61 @@ from tools import delegate_children as dc
 DAY = 86400.0
 
 
+class _StoreHandle:
+    """The shim's documented verbs plus the store verbs these tests drive.
+
+    ``hermes_state.SessionDB`` now carries only the plugin-guide methods; the rest of what these tests
+    call (``sessions``, ``maintenance.*``, the private readers) lives on the store it wraps. One lookup
+    order, so the test bodies below read as they always did.
+    """
+
+    def __init__(self, handle, path):
+        self._handle = handle
+        self._store = handle._store
+        self.db_path = path
+
+    def __getattr__(self, name):
+        for owner in (self._handle, self._store, self._store.maintenance):
+            try:
+                return getattr(owner, name)
+            except AttributeError:
+                continue
+        raise AttributeError(name)
+
+    # ── the store verbs these tests drive, on the repository/verbs that own them now ──
+    def _read_all(self, sql, params=()):
+        return self._store.holder()._read_all(sql, params)
+
+    def _read_one(self, sql, params=()):
+        return self._store.holder()._read_one(sql, params)
+
+    def list_prune_candidates(self, older_than_days=None, source=None, **filters):
+        from persistence.housekeeping.maintenance import PruneCriteria
+        whole_lineages = bool(filters.pop("whole_lineages", False))
+        return self._store.maintenance.list_prune_candidates(
+            older_than_days, source, criteria=PruneCriteria(**filters), whole_lineages=whole_lineages)
+
+    def maybe_auto_prune_and_vacuum(self, *, retention_days=90, min_interval_hours=24,
+                                    min_vacuum_interval_days=30, vacuum=True, sessions_dir=None):
+        from session_retention import run_auto_prune_and_vacuum
+        home = self.db_path.parent
+        return run_auto_prune_and_vacuum(
+            self._store, getattr(self._store, "admin", None), store_home=home, media_root=str(home),
+            retention_days=retention_days, min_interval_hours=min_interval_hours, vacuum=vacuum,
+            sessions_dir=sessions_dir, min_vacuum_interval_days=min_vacuum_interval_days)
+
+
+def _open(path):
+    """A store handle for the shim-era tests: the documented verbs plus the store's own."""
+    from hermes_state import SessionDB
+    return _StoreHandle(SessionDB(db_path=path), path)
+
+
 @pytest.fixture
 def db(tmp_path):
     from hermes_state import SessionDB
-    handle = SessionDB(db_path=tmp_path / "state.db")
-    yield handle
+    handle = _open(tmp_path / "state.db")
+    yield _StoreHandle(handle, tmp_path / "state.db")
     handle.close()
 
 
@@ -123,7 +173,7 @@ def test_schema_current_v32_state_db_gains_the_table_without_a_version_bump(tmp_
     from hermes_state_common import SCHEMA_VERSION
     assert SCHEMA_VERSION == 32
     path = tmp_path / "state.db"
-    seed = SessionDB(db_path=path)
+    seed = _open(path)
     seed.create_session("parent", source="desktop")
     seed.close()
     assert _rows(path) == []
@@ -141,7 +191,7 @@ def test_schema_v31_state_db_fixture_opens_and_gains_the_table(tmp_path):
     """An older (v31-stamped) store: our first use adds the table and leaves the version alone."""
     from hermes_state import SessionDB
     path = tmp_path / "state.db"
-    seed = SessionDB(db_path=path)
+    seed = _open(path)
     seed.create_session("parent", source="desktop")
     seed.close()
     conn = sqlite3.connect(path)
@@ -158,7 +208,7 @@ def test_schema_v31_state_db_fixture_opens_and_gains_the_table(tmp_path):
         assert conn.execute("SELECT status FROM delegate_children").fetchone()[0] == "running"
     finally:
         conn.close()
-    reopened = SessionDB(db_path=path)  # the ordinary open migrates v31 -> current with our table present
+    reopened = _open(path)  # the ordinary open migrates v31 -> current with our table present
     try:
         assert reopened.get_session("parent")["source"] == "desktop"
     finally:
@@ -173,7 +223,7 @@ def test_record_two_profiles_in_one_process_write_to_their_own_dbs(tmp_path):
         for name in ("alpha", "beta"):
             home = tmp_path / "profiles" / name
             home.mkdir(parents=True)
-            dbs.append(SessionDB(db_path=home / "state.db"))
+            dbs.append(_open(home / "state.db"))
         futures = []
         for name, handle in zip(("alpha", "beta"), dbs):
             parent = _parent(handle, session_id=f"parent-{name}", source="cli")
@@ -357,7 +407,7 @@ def test_keep_via_real_build_child_agent(tmp_path, monkeypatch):
     from hermes_state import SessionDB
     from run_agent import AIAgent
     from tools import delegate_tool as dt
-    handle = SessionDB(db_path=tmp_path / "state.db")
+    handle = _open(tmp_path / "state.db")
     kw = dict(api_key="k", base_url="https://openrouter.ai/api/v1", provider="openrouter", api_mode="chat_completions",
               model="anthropic/claude-sonnet-4.6", quiet_mode=True, skip_context_files=True, skip_memory=True,
               save_trajectories=False, enabled_toolsets=["file"])
@@ -632,8 +682,8 @@ def _running_row(db, child_id="kid-o", subagent_id="sa-0-orph"):
 
 
 def _process_runner(proc):
-    from hermes_state_common import _proc_start_ticks
-    from hermes_state_pidns import pid_namespace_id
+    from persistence.sqlite._state.common import _proc_start_ticks
+    from process_identity import pid_namespace_id
     ticks = _proc_start_ticks(proc.pid)
     assert ticks is not None
     return {"pid": proc.pid, "pidns": pid_namespace_id(), "start_ticks": ticks}
@@ -705,7 +755,7 @@ def test_orphan_replayed_unknown_completion_carries_the_kept_line(tmp_path, monk
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     from hermes_state import SessionDB
     from tools import async_delegation as ad
-    handle = SessionDB(db_path=tmp_path / "state.db")
+    handle = _open(tmp_path / "state.db")
     try:
         parent = _parent(handle, source="cli")
         _child_session(handle, "kid-r", "parent", "sa-0-rep")
@@ -817,7 +867,7 @@ def test_prune_manual_hermes_sessions_prune_spares_kept_children(tmp_path, monke
     from hermes_cli import sessions_cmd
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(dc, "_delegation_cfg", dict)
-    handle = SessionDB(db_path=tmp_path / "state.db")
+    handle = _open(tmp_path / "state.db")
     try:
         _old_lineage(handle)
         conn = sqlite3.connect(handle.db_path)
@@ -948,7 +998,7 @@ def test_record_read_on_a_read_only_db(db):
 def test_record_read_derives_a_due_rule_on_a_read_only_db(tmp_path):
     """e6's roster reads every turn: a due orphan on an unwritable store shows the derived state, never raises."""
     from hermes_state import SessionDB
-    handle = SessionDB(db_path=tmp_path / "state.db")
+    handle = _open(tmp_path / "state.db")
     store = dc.ChildStore(handle.db_path)
     token = store.record_run_start(child_id="kid-ro", subagent_id="sa-0-ro", holder_session_id="parent",
                                    conversation_id="parent", brief={"goal": "g"})
@@ -1109,7 +1159,7 @@ def test_orphan_alive_runner_whose_tick_died_stays_running_until_its_process_is_
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs /proc start ticks")
 def test_orphan_reused_pid_with_other_start_ticks_is_dead(db):
-    from hermes_state_pidns import pid_namespace_id
+    from process_identity import pid_namespace_id
     store, _ = _running_row(db)
     beat = time.time()
     _set(db.db_path, "kid-o", heartbeat_at=beat,
@@ -1120,8 +1170,8 @@ def test_orphan_reused_pid_with_other_start_ticks_is_dead(db):
 
 
 def test_orphan_unreadable_runner_falls_to_the_heartbeat_age(db, monkeypatch):
-    import hermes_state_common
-    from hermes_state_pidns import pid_namespace_id
+    from persistence.sqlite._state import common as state_common
+    from process_identity import pid_namespace_id
     store, _ = _running_row(db)
     t0 = time.time()
     _set(db.db_path, "kid-o", heartbeat_at=t0,
@@ -1130,8 +1180,8 @@ def test_orphan_unreadable_runner_falls_to_the_heartbeat_age(db, monkeypatch):
     def eperm(_pid, _sig):
         raise PermissionError(1, "Operation not permitted")
 
-    monkeypatch.setattr(hermes_state_common.os, "kill", eperm)
-    monkeypatch.setattr(hermes_state_common, "_proc_start_ticks", lambda _pid: None)
+    monkeypatch.setattr(state_common.os, "kill", eperm)
+    monkeypatch.setattr(state_common, "_proc_start_ticks", lambda _pid: None)
     assert store.get("kid-o", now=t0 + 60)["status"] == "running"
     assert store.get("kid-o", now=t0 + 301)["idle_reason"] == "orphaned"
 
@@ -1168,7 +1218,7 @@ def test_orphan_replay_keyed_on_the_unit_id_without_a_live_delegation_id(tmp_pat
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     from hermes_state import SessionDB
     from tools import async_delegation as ad
-    handle = SessionDB(db_path=tmp_path / "state.db")
+    handle = _open(tmp_path / "state.db")
     try:
         parent = _parent(handle, source="cli")
         _child_session(handle, "kid-u", "parent", "sa-0-unit")
@@ -1257,7 +1307,7 @@ def test_record_session_recovery_copies_kept_children(tmp_path):
     from hermes_cli.session_recovery import inspect_session_database, recover_session_database
     from hermes_state import SessionDB
     source, output = tmp_path / "state.db", tmp_path / "recovered.db"
-    seed = SessionDB(db_path=source)
+    seed = _open(source)
     seed.create_session("parent", source="cli")
     seed.close()
     assert dc.ChildStore(source).record_run_start(child_id="kid", subagent_id="sa-0-rec", holder_session_id="parent",
@@ -1275,7 +1325,7 @@ def test_record_session_recovery_without_kept_children_is_complete(tmp_path):
     from hermes_cli.session_recovery import recover_session_database
     from hermes_state import SessionDB
     source = tmp_path / "state.db"
-    seed = SessionDB(db_path=source)
+    seed = _open(source)
     seed.create_session("parent", source="cli")
     seed.close()
     report = recover_session_database(source, tmp_path / "recovered.db", work_dir=tmp_path)
@@ -1291,7 +1341,7 @@ def test_prune_protection_follows_the_pruned_dbs_own_profile_config(tmp_path, mo
         home.mkdir(parents=True)
     (off / "config.yaml").write_text("delegation:\n  keep_protects_transcripts: false\n")
     monkeypatch.setattr(dc, "_delegation_cfg", lambda: {"keep_protects_transcripts": True})  # the launch profile
-    handle = SessionDB(db_path=off / "state.db")
+    handle = _open(off / "state.db")
     try:
         _old_lineage(handle)
         _prune_all(handle)
@@ -1299,7 +1349,7 @@ def test_prune_protection_follows_the_pruned_dbs_own_profile_config(tmp_path, mo
     finally:
         handle.close()
     monkeypatch.setattr(dc, "_delegation_cfg", lambda: {"keep_protects_transcripts": False})
-    handle = SessionDB(db_path=on / "state.db")
+    handle = _open(on / "state.db")
     try:
         _old_lineage(handle)
         _prune_all(handle)
@@ -1562,7 +1612,7 @@ def test_prune_chain_is_honoured_by_the_manual_and_the_auto_maintenance_paths(tm
     from hermes_cli import sessions_cmd
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(dc, "_delegation_cfg", dict)
-    handle = SessionDB(db_path=tmp_path / "state.db")
+    handle = _open(tmp_path / "state.db")
     try:
         _ended(handle, "conv-0", end="compression")
         _ended(handle, "conv-1", parent="conv-0")
@@ -1916,8 +1966,8 @@ def test_prune_parent_sparing_requires_the_roots_argument():
     """``roots`` has no default: a caller that omits it must fail loudly instead of silently restoring the
     fail-open the root-seeding rule fixed (a conversation root's own parent would be spared again)."""
     import inspect
-    from hermes_state_maintenance import SessionMaintenanceMixin
-    parameters = inspect.signature(SessionMaintenanceMixin._parents_still_needed).parameters
+    from persistence.sqlite.housekeeping.maintenance import SQLiteSessionMaintenance
+    parameters = inspect.signature(SQLiteSessionMaintenance._parents_still_needed).parameters
     assert parameters["roots"].default is inspect.Parameter.empty
 
 
@@ -2050,8 +2100,8 @@ def test_list_two_profiles_in_one_process_never_see_each_other(tmp_path):
     """Another profile's ``state.db`` is never opened: not in the default scope, not in ``scope='profile'``."""
     from hermes_state import SessionDB
     import tools.delegate_tool_registry as dtr
-    alpha = SessionDB(db_path=tmp_path / "profiles" / "alpha" / "state.db")
-    beta = SessionDB(db_path=tmp_path / "profiles" / "beta" / "state.db")
+    alpha = _open(tmp_path / "profiles" / "alpha" / "state.db")
+    beta = _open(tmp_path / "profiles" / "beta" / "state.db")
     db_a, db_b = alpha._db if hasattr(alpha, "_db") else alpha, beta._db if hasattr(beta, "_db") else beta
     try:
         parent_a = _parent(db_a)
@@ -2076,12 +2126,12 @@ def test_list_survives_a_restart(tmp_path):
     from hermes_state import SessionDB
     import tools.delegate_tool_registry as dtr
     path = tmp_path / "state.db"
-    first = SessionDB(db_path=path)
+    first = _open(path)
     try:
         _kept_idle(first, _parent(first))
     finally:
         first.close()  # the owner process ends here
-    reopened = SessionDB(db_path=path)
+    reopened = _open(path)
     try:
         assert dtr._active_subagents == {}  # nothing in-process survives; the payload is built from the db
         payload = json.loads(dtr._handle_control_action("list", None, None, _parent(reopened)))
@@ -2189,7 +2239,7 @@ def test_ids_recovered_completion_of_a_finished_child_carries_its_ids(tmp_path, 
     from hermes_state import SessionDB
     from tools import async_delegation as ad
     from tools import delegate_tool_dispatch as dd
-    handle = SessionDB(db_path=tmp_path / "state.db")
+    handle = _open(tmp_path / "state.db")
     try:
         parent = _parent(handle, source="cli")
         _child_session(handle, "kid-u", "parent", "sa-0-unit")
@@ -2233,8 +2283,8 @@ def test_ids_child_of_another_profile_never_resolves(tmp_path):
     child by its ``child_id`` (a different mechanism from the other-conversation case)."""
     from hermes_state import SessionDB
     import tools.delegate_tool_registry as dtr
-    alpha = SessionDB(db_path=tmp_path / "profiles" / "alpha" / "state.db")
-    beta = SessionDB(db_path=tmp_path / "profiles" / "beta" / "state.db")
+    alpha = _open(tmp_path / "profiles" / "alpha" / "state.db")
+    beta = _open(tmp_path / "profiles" / "beta" / "state.db")
     db_a, db_b = alpha._db if hasattr(alpha, "_db") else alpha, beta._db if hasattr(beta, "_db") else beta
     try:
         parent_a = _parent(db_a, session_id="parent-a")
