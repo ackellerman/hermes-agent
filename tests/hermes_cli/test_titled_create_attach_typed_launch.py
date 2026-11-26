@@ -162,11 +162,18 @@ def test_a_launch_time_auth_failure_keeps_the_typed_launch_for_the_resume(monkey
                                            base_url=runtime["base_url"], api_mode=runtime["api_mode"],
                                            _fallback_activated=True)
         GatewayTurnPrepareMixin._sync_session_model_from_agent(
-            types.SimpleNamespace(_session_db=types.SimpleNamespace(_db=db)), "local-new", turn_agent)
+            # The runner reaches the store through `persistence` now; the shim's `_db` is the old door.
+            types.SimpleNamespace(persistence=db._store, _session_db=types.SimpleNamespace(_db=db)),
+            "local-new", turn_agent)
         row = db.get_session("local-new")
-        route = SessionDB.session_gateway_runtime(row)
+        from persistence.conversation.sessions import parse_model_config
+        from persistence.gateway.routing import gateway_runtime
+        model_config = parse_model_config(row.get("model_config"))
+        route = gateway_runtime(model_config, billing_provider=row.get("billing_provider"),
+                                billing_base_url=row.get("billing_base_url"))
         assert row["model"] == fallback_model
-        assert route["provider"] == fallback_provider and route["fallback_active"] is True
+        assert route.provider == fallback_provider
+        assert model_config.get("gateway_runtime", {}).get("fallback_active") is True
     finally:
         db.close()
 

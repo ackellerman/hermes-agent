@@ -88,8 +88,9 @@ def _owner(tmp_path, titles=()):
         sid = f"local-held-{index}"
         db.create_session(sid, source="cli")
         db.set_session_title(sid, title)
-    return db, types.SimpleNamespace(db=db, epoch=1, profile_id=str(tmp_path), instance_id="inst-1",
-                                     runner=None, events={})
+    # ``persistence`` is the handle the authority's own code reaches the store through now.
+    return db, types.SimpleNamespace(db=db, persistence=db._store, epoch=1, profile_id=str(tmp_path),
+                                     instance_id="inst-1", runner=None, events={})
 
 
 def _staged_writes(monkeypatch, db, ids):
@@ -103,7 +104,6 @@ def _staged_writes(monkeypatch, db, ids):
     import gateway.session_local_recovery as recovery
     import gateway.session_local_migration as migration
     import gateway.session_route_recovery as route_recovery
-    import hermes_state_local as state_local
     from gateway import session_local
 
     receipts = []
@@ -114,14 +114,15 @@ def _staged_writes(monkeypatch, db, ids):
         return receipt
 
     def commit(database, *, epoch, receipt):
-        database.create_session(receipt["session_id"], source="cli")
+        from tests.fixtures.storage_seed import seed_session
+        seed_session(database, receipt["session_id"], "cli")
         return receipt
 
     def restore(authority, sid):
         return types.SimpleNamespace(session_id=sid)
 
     monkeypatch.setattr(session_local, "stage_local_session", stage)
-    monkeypatch.setattr(state_local, "commit_local_session", commit)
+    monkeypatch.setattr(session_local, "commit_local_session", commit)  # the verb lives in session_local now
     monkeypatch.setattr(recovery, "restore_local_session", restore)
     # Title resolution's transport checks: this store has no lanes and no lineage receipts.
     monkeypatch.setattr(route_recovery, "handed_off_ref", lambda authority, sid: None)

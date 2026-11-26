@@ -496,7 +496,6 @@ class TestBusySessionOnboardingHint:
             "last_activity_desc": "api", "seconds_since_activity": 0.1,
         }
         runner._running_agents[sk] = agent
-        runner._running_agents_ts[sk] = time.time() - 5
         runner.adapters[event.source.platform] = adapter
 
         token = set_hermes_home_override(profile_home)
