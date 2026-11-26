@@ -63,6 +63,26 @@ def _dispatch_blocked_child(release: threading.Event, goal: str = "gated child")
     return handle["delegation_id"]
 
 
+async def _acknowledge_completed_notices(runner) -> None:
+    """Let the gateway's own delivery check dispose of a finished child's completion notice.
+
+    The real watcher dequeues the event and asks ``_completion_delivery_ready``; with no adapter for the
+    route that call marks it ``_no_transport`` -- durable, replayed after the restart, and exactly the
+    thing a restart wait must not hold for. This runner has no adapters, so the same call settles it.
+    """
+    from tools.process_registry import process_registry as _pr
+    await async_wait_until(lambda: delegation.active_count() == 0, timeout=5.0,
+                           what="the delegation to finish")
+    for _ in range(200):
+        pending = [evt for evt in list(_pr.completion_queue.queue)
+                   if isinstance(evt, dict) and evt.get("type") == "async_delegation"]
+        if not pending:
+            return
+        for evt in pending:
+            await runner._completion_delivery_ready(evt)
+            await asyncio.sleep(0)
+
+
 def _stop_recorder(stop_event: asyncio.Event) -> AsyncMock:
     """``runner.stop`` stand-in that records its call and sets *stop_event* (so a test can wait on it)."""
 
@@ -103,6 +123,7 @@ async def test_restart_wait_holds_stop_until_the_delegation_finishes(runner):
         runner.stop.assert_not_awaited()
     finally:
         release.set()
+    await _acknowledge_completed_notices(runner)
     await asyncio.wait_for(runner._restart_task, timeout=5.0)
     runner.stop.assert_awaited_once_with(
         restart=True, detached_restart=False, service_restart=True
