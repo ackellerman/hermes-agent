@@ -22,6 +22,7 @@ import pytest
 from tests.gateway.test_telegram_documents import _make_file_obj, _make_message, _make_photo
 from tests.plugins.platforms.telegram.test_text_then_photo_one_turn import _text, _topic_mode_rig, _update
 from tests.waiting import async_wait_until
+import plugins.platforms.telegram.adapter
 
 TOPICS = ("10", "20", "30")
 

@@ -18,6 +18,10 @@ import json
 
 import pytest
 
+# get_hermes_home() is the ambient home, and a symbolic profile id resolves it RELATIVE to the cwd:
+# run in a tmp cwd so the seeding cannot land in the checkout (conftest's guard).
+pytestmark = pytest.mark.usefixtures("authority_cwd_in_tmp")
+
 
 def _owner_home(monkeypatch):
     """A real owner on a real config: ``_load_gateway_config`` is not patched. ``run._hermes_home`` is

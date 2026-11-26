@@ -23,7 +23,9 @@ _URL = "https://svc-user:pw-USERINFO@gateway.example.invalid/v1?api-key=QUERYSEC
 @pytest.fixture
 def db(tmp_path):
     from hermes_state import SessionDB
-    handle = SessionDB(db_path=tmp_path / "state.db")
+    from tests.tools.test_delegate_children import _StoreHandle
+    path = tmp_path / "state.db"
+    handle = _StoreHandle(SessionDB(db_path=path), path)
     yield handle
     handle.close()
 

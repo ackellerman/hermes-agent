@@ -315,7 +315,7 @@ def test_cap_resets_per_turn_and_calls_never_leak_across_turns_or_sessions(make_
 
 
 def test_candidate_is_a_provisional_verification_row_superseded_by_the_final(make_agent, plugins):
-    from agent.agent_runtime_helpers import _merge_consecutive_assistants
+    from session_rules.turns import _merge_consecutive_assistants
     from agent.turn_stop_gates import PRE_FINAL_STOP_HOOK
 
     plugins.register(PRE_FINAL_STOP_HOOK, _always_continue([]))

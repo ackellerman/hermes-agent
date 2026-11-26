@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, patch
 from gateway.config import Platform
 from gateway.outbound.send import _send_to_platform, send_message_tool
 from gateway.outbound.targets import _parse_target_ref
+import plugins.platforms.telegram.standalone
 
 
 def _run_async_immediately(coro):

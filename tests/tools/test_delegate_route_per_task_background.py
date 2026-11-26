@@ -93,7 +93,8 @@ def _spawn(background, monkeypatch):
     import tools.delegate_tool as dt
     from tools import async_delegation
 
-    monkeypatch.setattr(dt, "_load_config", dict)
+    from tools import delegate_tool_config as dtc
+    monkeypatch.setattr(dtc, "_load_config", dict)  # the config reader lives there now
     monkeypatch.setattr("tools.delegate_tool_routes._active_provider", lambda config: _PerTaskBackend())
     admitted = []
 

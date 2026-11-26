@@ -14,6 +14,7 @@ import pytest
 from tests.gateway.test_telegram_documents import _make_document, _make_file_obj, _make_message, _make_video
 from tests.plugins.platforms.telegram.test_text_then_photo_one_turn import _adapter, _text, _update
 from tests.waiting import async_wait_until
+import plugins.platforms.telegram.adapter
 
 
 def _slow_video(release: asyncio.Event, user_id: int = 1):

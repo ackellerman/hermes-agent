@@ -12,6 +12,7 @@ import pytest
 
 from agent import conversation_compression as cc
 from gateway.run import _seed_hygiene_system_prompt
+import plugins.context_engine
 
 STORED = "You are Hermes.\n\n## Skills (mandatory)\n<available_skills>\n- a: b\n</available_skills>"
 DEGRADED = "You are Hermes."
