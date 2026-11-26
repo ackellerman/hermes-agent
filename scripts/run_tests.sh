@@ -321,7 +321,6 @@ done < <("$PYTHON" "$ENV_POLICY" --runner-env)
 # These are test-infrastructure knobs, not credentials — same class as the
 # HERMES_RUN_SLOW_PET_TESTS / HERMES_E2E_BROWSER / HERMES_RUN_E2E opt-ins
 # forwarded below.
-# SSL_CERT_FILE/DIR are trust-store locations: the pinned interpreter's
 # ── Run in hermetic env ──────────────────────────────────────────────────────
 # env -i: start with empty environment, opt-in only what the policy allows.
 # No credential var can leak — you'd have to add it to the policy module.

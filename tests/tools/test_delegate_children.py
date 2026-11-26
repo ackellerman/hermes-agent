@@ -186,10 +186,11 @@ def test_schema_created_on_first_use_through_the_parents_db_path(db):
     _finish(future)
 
 
-def test_schema_current_v32_state_db_gains_the_table_without_a_version_bump(tmp_path):
+def test_schema_current_state_db_gains_the_table_without_a_version_bump(tmp_path):
     from hermes_state import SessionDB
     from persistence.sqlite._schema_ddl import SCHEMA_VERSION
-    assert SCHEMA_VERSION >= 32  # the kept table is lazy: it never adds a schema bump
+    # The kept table is lazy: it never adds a schema bump, so 32 is a floor, not a pin.
+    assert SCHEMA_VERSION >= 32
     path = tmp_path / "state.db"
     seed = _open(path)
     seed.create_session("parent", source="desktop")

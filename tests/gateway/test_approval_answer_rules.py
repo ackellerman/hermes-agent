@@ -177,8 +177,9 @@ def test_typed_approve_takes_the_oldest_request_and_stops_at_it(discord):
 
     assert first.done.wait(5) and first.ran == [COMMAND], "one /approve takes the oldest request"
     assert not second.done.is_set()
-    # The command-name echo (and the pending count with it) is dropped for this sync under rule c:
-    # upstream's /approve confirmation is its count line alone (receipts/step-1/dropped-tests.txt).
+    # The command-name echo (and the pending count with it) is dropped for this sync under rule c,
+    # as is the /deny reply's command-name detail: upstream's /approve and /deny confirmations are
+    # each its count line alone (receipts/step-1/dropped-tests.txt).
 
     discord.slash("deny", discord.source("thread", user_id="43"))
 
