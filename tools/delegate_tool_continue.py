@@ -258,11 +258,13 @@ def _idle_seconds(spec: dict[str, Any], record: Optional[dict[str, Any]], parent
         if db is None:
             return None
         try:
-            row = db.get_session(session_id)
+            # A ``Persistence`` handle forwards repositories, not the deprecated shim's verbs:
+            # ``sessions.get`` returns the row (``SessionRecord``) that carries ``ended_at``.
+            row = db.sessions.get(session_id)
         except Exception:
             logger.debug("resume window: session %s unreadable", session_id, exc_info=True)
             return None
-    ended = (row or {}).get("ended_at")
+    ended = row.get("ended_at") if isinstance(row, dict) else getattr(row, "ended_at", None)
     return max(0.0, now - float(ended)) if isinstance(ended, (int, float)) and not isinstance(ended, bool) else None
 
 
