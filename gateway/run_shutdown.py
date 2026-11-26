@@ -1547,12 +1547,13 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         subtracting from the bare-ID active count: two profiles can run the same job ID, and one
         excluded run must not hide the other.
         """
+        # The async delegation registry is counted ONCE, by `_active_async_delegation_count` below: adding
+        # `active_delegation_count` here too made one live child read as two units held for.
         non_cron = (
             self._running_agent_count()
             + managed_turn_count(self)
             + self._active_api_run_count()
             + self._active_deferred_agent_worker_count()
-            + active_delegation_count()
         )
         return (
             max(0, non_cron - self._wedged_chat_agent_count())

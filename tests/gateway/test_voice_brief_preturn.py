@@ -690,6 +690,7 @@ def test_strict_legacy_natural_eof_completes(monkeypatch):
 
 
 def test_strict_mixer_natural_eof_completes(monkeypatch):
+    pytest.importorskip("numpy", reason="the voice extra (numpy) is not installed")
     from plugins.platforms.discord.voice_mixer import VoiceMixer
     from plugins.platforms.discord import adapter as module
     mixer = VoiceMixer()

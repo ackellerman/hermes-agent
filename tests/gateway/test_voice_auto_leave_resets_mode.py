@@ -166,7 +166,7 @@ async def _start_a_fresh_gateway(rig, monkeypatch, tmp_path):
     monkeypatch.setattr(GatewayRunner, "_VOICE_MODE_PATH", rig.mode_path)
     runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
     if runner._session_db is not None:
-        await runner._session_db.close()
+        runner._session_db.close()  # the store's close is synchronous now
     return runner
 
 
