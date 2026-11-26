@@ -543,6 +543,9 @@ async def test_t9_speech_routed_to_another_profile_records_no_session_and_starts
     probe.discover(homes.work)
     other = homes.default / "profiles" / "other"
     other.mkdir()
+    # A bare dir is not a LIVE profile: the identity marker is what lets the gateway serve the route
+    # (``named_profile_is_live``); without it the source is refused before any turn is dispatched.
+    (other / "config.yaml").write_text("{}\n", encoding="utf-8")
     monkeypatch.setattr("gateway.run._multiplex_profile_homes",
                         lambda _cfg: [("default", homes.default), ("work", homes.work), ("other", other)])
     rig = Rig(homes.tmp, multiplex=True, primary_name="default")

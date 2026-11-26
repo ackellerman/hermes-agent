@@ -816,10 +816,9 @@ def test_a_clip_started_meanwhile_leaves_the_text_post_only(edge, monkeypatch, t
 
 
 def test_newer_voice_input_held_reads_the_fifo(owner, monkeypatch):
-    import hermes_state_runtime
-    from hermes_state_runtime import (
-        admit_session_input, claim_session_input, list_session_admissions, rehome_queued_inputs,
-    )
+    from gateway.session_persistence import authority_persistence
+
+    admissions = authority_persistence(owner).admissions
 
     ref = owner.register(_source())
     session_id = ref.session_id
@@ -830,8 +829,8 @@ def test_newer_voice_input_held_reads_the_fifo(owner, monkeypatch):
         envelope = {"event": {"message_id": request_id}}
         if message_type:
             envelope["message_type"] = message_type
-        return admit_session_input(
-            owner.db, epoch=owner.epoch, principal_id="messaging:t", session_id=sid,
+        return admissions.admit(
+            epoch=owner.epoch, principal_id="messaging:t", session_id=sid,
             request_id=request_id, payload={"text": text, "native_text_v1": envelope},
         )
 
@@ -841,7 +840,7 @@ def test_newer_voice_input_held_reads_the_fifo(owner, monkeypatch):
         )
 
     admit(session_id, "m1", "say this", "voice")
-    assert claim_session_input(owner.db, epoch=owner.epoch, session_id=session_id)
+    assert admissions.claim(epoch=owner.epoch, session_id=session_id)
     assert held() is False                  # only the head the running turn claimed
     admit(session_id, "m2", "typed behind it", None)
     assert held() is False                  # a queued TEXT input is not a newer voice input
@@ -857,22 +856,22 @@ def test_newer_voice_input_held_reads_the_fifo(owner, monkeypatch):
     target = owner.register(_source(chat_id="789")).session_id
     admit(donor, "d1", "older voice", "voice")
     admit(target, "t1", "turn in progress", "voice")
-    started = claim_session_input(owner.db, epoch=owner.epoch, session_id=target)
-    assert isinstance(started, dict) and started["status"] == "started"
-    moved = rehome_queued_inputs(
-        owner.db, epoch=owner.epoch, old_session_id=donor, new_session_id=target,
+    started = admissions.claim(epoch=owner.epoch, session_id=target)
+    assert started is not None and started is not False and started.status == "started"
+    moved = admissions.rehome_queued(
+        epoch=owner.epoch, old_session_id=donor, new_session_id=target,
         principal_prefix="messaging:",
     )
-    rows = {row["request_id"]: row for row in list_session_admissions(owner.db, session_id=target)}
-    assert moved == [rows["d1"]["admission_id"]]
-    assert rows["d1"]["status"] == "queued" and rows["t1"]["status"] == "started"
-    assert rows["d1"]["seq"] < rows["t1"]["seq"], "the moved row must sit below the started row"
+    rows = {row.request_id: row for row in admissions.list(session_id=target)}
+    assert moved == [rows["d1"].admission_id]
+    assert rows["d1"].status == "queued" and rows["t1"].status == "started"
+    assert rows["d1"].seq < rows["t1"].seq, "the moved row must sit below the started row"
     assert held(target, owner.sessions[target].route) is False
 
     # The whole probe is guarded: a read that fails reads False instead of raising, so a check that
     # cannot see the FIFO can never block the turn. (The read works just above: it says True.)
     assert held() is True
-    monkeypatch.setattr(hermes_state_runtime, "list_session_admissions", _unreadable)
+    monkeypatch.setattr("persistence.sqlite.authority._admission_store.list_session_admissions", _unreadable)
     assert held() is False
 
     # The floor also leaves a STEERING transfer out of the running turn's place. No writer can make

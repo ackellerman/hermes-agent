@@ -190,7 +190,8 @@ def _fifo_holds_voice(authority: Any, *, session_key: Optional[str], session_id:
     only inputs admitted AFTER this turn began count as newer. A voice envelope in that window means
     the user has already said something else: the brief would speak over it.
     """
-    from hermes_state_runtime import STEERING, list_session_admissions
+    from gateway.session_persistence import authority_persistence
+    from persistence.authority.vocabulary import STEERING
 
     sids = {
         sid for sid, live in (getattr(authority, "sessions", None) or {}).items()
@@ -199,16 +200,17 @@ def _fifo_holds_voice(authority: Any, *, session_key: Optional[str], session_id:
     owner = authority.logical_owner(session_id)
     if owner:
         sids.add(owner)
+    admissions = authority_persistence(authority).admissions
     for sid in sorted(sids):
-        rows = list_session_admissions(authority.db, session_id=sid)
+        rows = admissions.list(session_id=sid)
         floor = max(
-            (row["seq"] for row in rows if row["status"] == "started" and row.get("outcome") != STEERING),
+            (row.seq for row in rows if row.status == "started" and row.outcome != STEERING),
             default=-1,
         )
         for row in rows:
-            if row["status"] != "queued" or row["seq"] <= floor:
+            if row.status != "queued" or row.seq <= floor:
                 continue
-            envelope = (row.get("payload") or {}).get("native_text_v1") or {}
+            envelope = (row.payload or {}).get("native_text_v1") or {}
             if envelope.get("message_type") == "voice":
                 return True
     return False
