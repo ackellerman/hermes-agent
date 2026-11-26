@@ -2928,12 +2928,13 @@ def _ld_library_path_line(system: bool, target_home_dir: str | None = None) -> s
 
     The installed unit is the fallback source: the unit is regenerated and compared on every
     start/restart/status, and a shell without the export (ssh, cron, ``sudo`` strips ``LD_*``)
-    must not be able to "repair" the line away."""
-    raw = os.environ.get("LD_LIBRARY_PATH", "") or _installed_unit_ld_library_path(system)
-    components = [p for p in raw.split(":") if p]
-    if target_home_dir is not None:
-        components = [_remap_path_for_user(p, target_home_dir) for p in components]
-    return _systemd_env_line("LD_LIBRARY_PATH", ":".join(components)) if components else ""
+    must not be able to "repair" the line away.
+
+    The line itself is :func:`hermes_cli.gateway_install_paths._ld_library_path_line`, which also
+    drops components inside an install's ``installs/<key>/environments/`` generation (a path the next
+    ``hermes update`` deletes): the unit must survive a dependency sync."""
+    from hermes_cli.gateway_install_paths import _ld_library_path_line as _filtered_line
+    return _filtered_line(system, target_home_dir)
 
 
 def _hermes_home_for_target_user(target_home_dir: str) -> str:
