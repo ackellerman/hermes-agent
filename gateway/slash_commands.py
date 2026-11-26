@@ -1247,8 +1247,7 @@ class GatewaySlashCommandsMixin(
         count = sum(resolve_gateway_approval(session_key, choice, request_id=rid) for rid in request_ids)
         if not count:
             return t("gateway.approve.no_pending")
-        confirmation_text = (t(f"gateway.approve.{choice}_{'plural' if count > 1 else 'singular'}", count=count)
-                             + approval_answer_detail(resolved, remaining))
+        confirmation_text = t(f"gateway.approve.{choice}_{'plural' if count > 1 else 'singular'}", count=count)
         logger.info("User approved %d dangerous command(s) via /approve (%s)", count, choice)
         return await self._deliver_approval_confirmation(event, confirmation_text, "approve")
 
@@ -1277,7 +1276,7 @@ class GatewaySlashCommandsMixin(
         logger.info("User denied %d dangerous command(s) via /deny%s", count,
                     " (with reason)" if reason else "")
         key = "gateway.deny.denied" + ("_reason" if reason else "") + ("_plural" if count > 1 else "_singular")
-        confirmation_text = t(key, count=count, reason=reason) + approval_answer_detail(resolved, remaining)
+        confirmation_text = t(key, count=count, reason=reason)
         return await self._deliver_approval_confirmation(event, confirmation_text, "deny")
 
     async def _handle_curator_command(self, event: MessageEvent) -> str:
