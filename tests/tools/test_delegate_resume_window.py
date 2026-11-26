@@ -15,6 +15,7 @@ import json
 import logging
 import sqlite3
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -85,9 +86,29 @@ def _spawned(tmp_path, delegation=None, model=None):
     return model, parent, sid
 
 
+def _db_path(parent):
+    """The parent's ``state.db`` file: the deprecated ``SessionDB`` shim carries no ``db_path``, the store it
+    wraps names a profile scope whose home key holds the file."""
+    from tools.delegate_tool_resumable import store_scope_of
+    scope = store_scope_of(parent._session_db)
+    return Path(scope.hermes_home_key) / "state.db"
+
+
+def _recover(parent, sid):
+    """Boot recovery of *sid* on the parent's store, through the same primitives
+    ``tools.async_delegation.recover_abandoned_delegations`` uses for the ambient profile: the plan, the records it
+    finishes and their recovery write, landed by one ``recover_abandoned_delegations`` call."""
+    def _do(ledger):
+        plan = resumable.recovery_plan(ledger.list_inflight_subagents(), lambda pid, started: False)
+        recovered = resumable.recovered_records({k: v for k, v in plan.items() if k == sid})
+        return ledger.recover_abandoned_delegations(
+            recoveries=[], subagent_recoveries=resumable.subagent_recoveries(recovered), limits=resumable._limits())
+    return resumable._write(_db_path(parent), _do)
+
+
 def _set_record(parent, sid, *, expires_at=None, drop=(), **fields):
     """Rewrite the child's durable record: the fields given, minus *drop*, unexpired at the injected clock."""
-    conn = sqlite3.connect(parent._session_db.db_path)  # health: allow HX015 -- test edits a temp-home store
+    conn = sqlite3.connect(_db_path(parent))  # health: allow HX015 -- test edits a temp-home store
     with conn:
         raw = conn.execute("SELECT record_json FROM resumable_subagents WHERE subagent_id=?", (sid,)).fetchone()[0]
         record = {**json.loads(raw), **fields}
@@ -99,7 +120,7 @@ def _set_record(parent, sid, *, expires_at=None, drop=(), **fields):
 
 
 def _set_row(parent, sid, **cols):
-    conn = sqlite3.connect(parent._session_db.db_path)  # health: allow HX015 -- test edits a temp-home store
+    conn = sqlite3.connect(_db_path(parent))  # health: allow HX015 -- test edits a temp-home store
     with conn:
         conn.execute(f"UPDATE resumable_subagents SET {', '.join(f'{k}=?' for k in cols)} WHERE subagent_id=?",
                      (*cols.values(), sid))
@@ -107,14 +128,14 @@ def _set_row(parent, sid, **cols):
 
 
 def _drop_record(parent, sid):
-    conn = sqlite3.connect(parent._session_db.db_path)  # health: allow HX015 -- test edits a temp-home store
+    conn = sqlite3.connect(_db_path(parent))  # health: allow HX015 -- test edits a temp-home store
     with conn:
         conn.execute("DELETE FROM resumable_subagents WHERE subagent_id=?", (sid,))
     conn.close()
 
 
 def _set_session(parent, session_id, **cols):
-    conn = sqlite3.connect(parent._session_db.db_path)  # health: allow HX015 -- test edits a temp-home store
+    conn = sqlite3.connect(_db_path(parent))  # health: allow HX015 -- test edits a temp-home store
     with conn:
         conn.execute(f"UPDATE sessions SET {', '.join(f'{k}=?' for k in cols)} WHERE id=?",
                      (*cols.values(), session_id))
@@ -122,7 +143,7 @@ def _set_session(parent, session_id, **cols):
 
 
 def _drop_session(parent, session_id):
-    conn = sqlite3.connect(parent._session_db.db_path)  # health: allow HX015 -- test edits a temp-home store
+    conn = sqlite3.connect(_db_path(parent))  # health: allow HX015 -- test edits a temp-home store
     with conn:
         conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
     conn.close()
@@ -350,8 +371,7 @@ def test_recovered_child_resumes_past_window(monkeypatch, tmp_path):
     model, parent, sid = _spawned(tmp_path)
     _set_session(parent, model.turns[0]["session_id"], ended_at=clock.now - 7200)
     _set_row(parent, sid, state="running", owner_pid=_DEAD_PID, owner_started_at=None)
-    resumable._write(parent._session_db.db_path, lambda conn: resumable.recover_abandoned(
-        conn, {sid: (_DEAD_PID, None, [])}))
+    _recover(parent, sid)
     recovered = _durable(parent, sid)
     assert recovered["state"] == "resumable", recovered
     assert "stopped_at" not in recovered and recovered["last_run_seconds"] is None
@@ -402,7 +422,8 @@ def test_invalid_config_warns_and_uses_default(caplog, monkeypatch):
     # A mapping with no `default` at all: the loader deep-merges `{default: 270}` into every real config, so this
     # shape is only reachable when the config is set in-process. An unlisted profile still gets the built-in
     # 270 s — never the mapping's first value (3540 here) and never 0.
-    monkeypatch.setattr(delegate_tool_config, "_cfg", lambda: {"resume_window_seconds": {"reviewer": 3540}})
+    monkeypatch.setattr(delegate_tool_config, "_load_config",
+                        lambda: {"resume_window_seconds": {"reviewer": 3540}})
     assert _resume_window_seconds("implementer") == 270
     assert _resume_window_seconds("reviewer") == 3540
 

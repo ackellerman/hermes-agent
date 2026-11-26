@@ -26,7 +26,7 @@ from unittest.mock import patch
 
 from tests.tools.test_delegate_continue_kept_children import _continue, _durable
 from tests.tools.test_delegate_resume_window import (
-    _Clock, _DEAD_PID, _set_record, _set_row, _set_session, _spawned, _use_clock,
+    _Clock, _DEAD_PID, _db_path, _recover, _set_record, _set_row, _set_session, _spawned, _use_clock,
 )
 from tools import delegate_tool_continue as dtc
 from tools import delegate_tool_resumable as resumable
@@ -38,7 +38,7 @@ PAST = WINDOW + 3600    # an idle age an hour past it
 def _stop_cause(parent, sid):
     """The row's ``stop_cause`` column (``_durable`` carries the record JSON, not the columns beside it): what boot
     recovery and the dead-owner reclaim wrote, and what a live stop left."""
-    conn = sqlite3.connect(parent._session_db.db_path)  # health: allow HX015 -- test reads a temp-home store
+    conn = sqlite3.connect(_db_path(parent))  # health: allow HX015 -- test reads a temp-home store
     try:
         row = conn.execute("SELECT stop_cause FROM resumable_subagents WHERE subagent_id=?", (sid,)).fetchone()
     finally:
@@ -51,7 +51,7 @@ def _spy_start(monkeypatch):
     running a child. ``_start`` is looked up on the module, so patching it there is what the refusal guards."""
     calls = []
 
-    def start(sid, message, spec, parent_agent, background, record=None, built=None):
+    def start(sid, message, spec, parent_agent, background, record=None, run_origin="continue", built=None):
         calls.append({"subagent_id": sid, "message": message, "outcome": (record or {}).get("outcome")})
         return json.dumps({"status": "dispatched", "delegation_id": "dlg-1", "subagent_ids": [sid]}), None
 
@@ -81,8 +81,7 @@ def test_boot_recovered_unknown_resumes_past_window(monkeypatch, tmp_path):
     model, parent, sid = _spawned(tmp_path)
     _set_session(parent, model.turns[0]["session_id"], ended_at=clock.now - 7200)
     _set_row(parent, sid, state="running", owner_pid=_DEAD_PID, owner_started_at=None, stop_cause=None)
-    resumable._write(parent._session_db.db_path, lambda conn: resumable.recover_abandoned(
-        conn, {sid: (_DEAD_PID, None, [])}))
+    _recover(parent, sid)
     recovered = _durable(parent, sid)
     assert recovered["state"] == "resumable" and recovered["outcome"] == "unknown", recovered
     assert "stopped_at" not in recovered, recovered
@@ -104,8 +103,7 @@ def test_boot_recovered_interrupted_resumes_with_no_idle_age(monkeypatch, tmp_pa
     _set_session(parent, model.turns[0]["session_id"], ended_at=None)
     _set_row(parent, sid, state="running", owner_pid=_DEAD_PID, owner_started_at=None,
              stop_cause=resumable.GATEWAY_SHUTDOWN)
-    resumable._write(parent._session_db.db_path, lambda conn: resumable.recover_abandoned(
-        conn, {sid: (_DEAD_PID, None, [])}))
+    _recover(parent, sid)
     recovered = _durable(parent, sid)
     assert recovered["state"] == "resumable" and recovered["outcome"] == "interrupted", recovered
     assert "stopped_at" not in recovered and recovered["last_run_seconds"] is None, recovered

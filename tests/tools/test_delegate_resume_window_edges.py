@@ -15,7 +15,7 @@ from tests.tools.test_delegate_continue_kept_children import (
     _KeptModel, _forget_process_state, _kept_parent, _kept_rows, _spawn_kept,
 )
 from tests.tools.test_delegate_resume_window import (
-    _Roles, _configure, _set_record, _write_profile,
+    _Roles, _configure, _db_path, _set_record, _write_profile,
 )
 from tests.waiting import wait_until
 from tools import delegate_children as dc
@@ -32,7 +32,7 @@ def _wait_idle(parent, count):
 
 def _set_kept_status(parent, sid, status):
     """Rewrite a child's kept row (``delegate_children``) — the row ``action='list'`` reads its status from."""
-    conn = sqlite3.connect(parent._session_db.db_path)  # health: allow HX015 -- test edits a temp-home store
+    conn = sqlite3.connect(_db_path(parent))  # health: allow HX015 -- test edits a temp-home store
     with conn:
         conn.execute(f"UPDATE {dc.TABLE} SET status=? WHERE subagent_id=?", (status, sid))
     conn.close()
