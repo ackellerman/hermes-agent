@@ -168,7 +168,7 @@ def resolve_gateway_approval_report(session_key: str, choice: str,
         if request_id:
             entry = _entry_for_request(session_key, request_id)
             if entry is None:
-                return 0
+                return [], 0
             queue.remove(entry)
             targets = [entry]
         elif resolve_all:
