@@ -71,7 +71,7 @@ def sibling_metrics(first: dict, second: dict) -> dict:
     }
 
 
-def _sibling_first_requests():
+def _sibling_first_requests(cache_ttl: str = "auto"):
     from hermes_state import SessionDB
     from run_agent import AIAgent
     from tests.e2e.core.history._helpers import NO_BACKGROUND_REVIEW, OFFLINE_CONFIG
@@ -86,7 +86,7 @@ def _sibling_first_requests():
         route = (f"custom_providers:\n  - name: cacherelay\n    base_url: {srv.base_url}\n    api_key: sk-fake-e2e\n"
                  "    models:\n      fake-model:\n        prompt_caching: true\n")
         write_hermes_home(home, srv.base_url, extra_config=OFFLINE_CONFIG + NO_BACKGROUND_REVIEW + route
-                          + "prompt_caching:\n  cache_ttl: auto\n")
+                          + f"prompt_caching:\n  cache_ttl: {cache_ttl}\n")
         parent = AIAgent(provider="custom:cacherelay", base_url=srv.base_url, api_key="sk-fake-e2e", model="fake-model",
                          session_db=SessionDB(db_path=home / "state.db"), session_id="parent", quiet_mode=True,
                          platform="cli", enabled_toolsets=["terminal", "file", "skills", "delegation"])
@@ -101,11 +101,16 @@ def _sibling_first_requests():
     return by_goal["GOAL-ALPHA"], by_goal["GOAL-BETA"], parent_ttl
 
 
+def _child_cache_ttls(first: dict, second: dict) -> list[str]:
+    """The tiers the two children's wire markers carry (an unmarked marker is the 5m default)."""
+    return sorted({part["cache_control"].get("ttl", "5m") for req in (first, second) for msg in req["messages"]
+                   if isinstance(msg.get("content"), list) for part in msg["content"] if "cache_control" in part})
+
+
 def test_siblings_share_every_block_before_their_task_text_and_the_skills_index_ends_at_a_breakpoint(record_property):
     first, second, parent_ttl = _sibling_first_requests()
     metrics = sibling_metrics(first, second)
-    ttls = sorted({part["cache_control"].get("ttl", "5m") for req in (first, second) for msg in req["messages"]
-                   if isinstance(msg.get("content"), list) for part in msg["content"] if "cache_control" in part})
+    ttls = _child_cache_ttls(first, second)
     metrics["child_cache_ttls"], metrics["parent_cache_ttl"] = ttls, parent_ttl
     record_property("sibling_metrics", json.dumps(metrics, sort_keys=True))
 
@@ -123,3 +128,18 @@ def test_siblings_share_every_block_before_their_task_text_and_the_skills_index_
     # never take the upgrade — they stay on the parent's tier at the moment they are spawned.
     assert parent_ttl in ("5m", "1h"), parent_ttl
     assert ttls == [parent_ttl], (parent_ttl, ttls)
+
+
+def test_a_parent_on_1h_does_not_hand_the_upgrade_to_its_children(record_property):
+    """The spawn rule with the parent already on 1h, which the auto case above never shows."""
+    first, second, parent_ttl = _sibling_first_requests(cache_ttl="1h")
+    metrics = sibling_metrics(first, second)
+    ttls = _child_cache_ttls(first, second)
+    metrics["child_cache_ttls"], metrics["parent_cache_ttl"] = ttls, parent_ttl
+    record_property("sibling_metrics", json.dumps(metrics, sort_keys=True))
+
+    assert parent_ttl == "1h", parent_ttl
+    # Upstream's spawn rule, ``_apply_child_cache_ttl`` in ``tools/delegate_tool.py``: a delegated
+    # child's 1h is clamped to 5m unless the child's OWN profile pins ``cache_ttl: 1h``; the
+    # launching profile's 1h never carries over to its children.
+    assert ttls == ["5m"], (parent_ttl, ttls)
