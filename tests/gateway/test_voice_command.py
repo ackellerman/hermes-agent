@@ -693,6 +693,9 @@ class TestVoiceChannelCommands:
         mock_adapter._client = MagicMock()
         mock_adapter._client.get_channel = MagicMock(return_value=AsyncMock())
         mock_adapter.handle_message = AsyncMock()
+        # A real adapter carries the runner that owns it; an auto-created mock attribute made the
+        # parked-route probe (`profile_parked` -> session_runtime_descriptor) read a coroutine.
+        mock_adapter.gateway_runner = runner
         runner.adapters = {}
         runner._profile_adapters = {
             "team-bot": {Platform.DISCORD: mock_adapter},

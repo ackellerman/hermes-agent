@@ -89,6 +89,10 @@ def test_command_reaches_checkout_preparation_without_holder_gates(monkeypatch, 
     monkeypatch.setattr(update_inventory, "collect_runtime_inventory", lambda: update_inventory.UpdatePlan())
     monkeypatch.setattr(main, "_run_pre_update_backup", lambda args: reached.append("backup"))
     monkeypatch.setattr(main, "_pause_windows_gateways_for_update", lambda: reached.append("pause"))
+    # The POSIX arm reads THIS host's pause record and adopts (and stops) whatever gateways it names:
+    # pin it, so a run on a busy host never probes or signals a process outside the test.
+    from hermes_cli import update_cmd_posix_pause
+    monkeypatch.setattr(update_cmd_posix_pause, "arm_pause", lambda **_kwargs: None)
     monkeypatch.setattr(main, "_desktop_packaged_executable", lambda root: None)
     monkeypatch.setattr(main, "_desktop_dist_exists", lambda root: False)
 

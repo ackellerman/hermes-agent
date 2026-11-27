@@ -16,6 +16,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from hermes_state import SessionDB
+from persistence.conversation.messages import NewMessage
+from persistence.conversation.sessions import NewSession
 
 
 def _built(inline: bool, monkeypatch, *, oneshot: bool = False):
@@ -84,9 +86,10 @@ class _ScriptedModel:
         def run_conversation(user_message, conversation_history=None, **_):
             self.turns.append({"session_id": child.session_id, "message": user_message,
                                "history": conversation_history})
-            db.create_session(child.session_id, "subagent", parent_session_id=kw.get("parent_session_id"))
-            db.append_message(child.session_id, "user", user_message)
-            db.append_message(child.session_id, "assistant", f"done: {user_message}")
+            db.sessions.create(NewSession(session_id=child.session_id, source="subagent",
+                                          parent_session_id=kw.get("parent_session_id")))
+            db.messages.append(child.session_id, NewMessage(role="user", content=user_message))
+            db.messages.append(child.session_id, NewMessage(role="assistant", content=f"done: {user_message}"))
             return {"final_response": f"done: {user_message}", "completed": True, "api_calls": 1}
 
         child.run_conversation.side_effect = run_conversation
@@ -117,11 +120,11 @@ def test_a_call_built_from_the_joined_schema_continues_the_child_inside_the_call
     with patch("run_agent.AIAgent", side_effect=model):
         first = json.loads(delegate_tool.delegate_task(
             tasks=[{"goal": "write parser"}], background=True, parent_agent=parent))
-        follow_up["subagent_id"] = first["subagent_ids"][0]
+        follow_up["subagent_id"] = first["results"][0]["subagent_id"]
         again = json.loads(delegate_tool.delegate_task(**follow_up, background=True, parent_agent=parent))
-    # Upstream's background answer is a dispatch handle (the result re-enters as a later message),
-    # so what the call itself must show is the same child continued - not a summary.
-    assert again["subagent_ids"] == [follow_up["subagent_id"]], again
+    # This session joins its delegations in the turn (the file's premise), so the call's own answer is
+    # the joined result: it must name the same child continued, on the same conversation.
+    assert again["results"][0]["subagent_id"] == follow_up["subagent_id"], again
     assert model.turns[1]["session_id"] == model.turns[0]["session_id"]
     assert model.turns[1]["history"][-1]["content"] == "done: write parser"
 

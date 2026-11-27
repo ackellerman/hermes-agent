@@ -33,6 +33,17 @@ def standalone_host(tmp_path, monkeypatch):
     monkeypatch.setattr(gm, "_installed_services", lambda _home: [])
     monkeypatch.setattr(gm, "_live_gateway_pid", lambda _home: None)
     monkeypatch.setattr(gm, "_host_supports_migration", lambda: None)
+    # The merged tree asks two more ways — the reconcile's own-gateway liveness probe and the
+    # migration plan's per-profile ownership/host-owner probes — and either read the real host, so a
+    # gateway another session runs kept the rescan standalone (and made the answer's shape depend on
+    # it). Pinned to none here, like the probes above.
+    import gateway.status as gateway_status
+    monkeypatch.setattr(gateway_status, "live_gateway_pid_for_home", lambda _home, **_kwargs: None)
+    # Ownership of a profile's own gateway is answered through the same fixture seam above, so a
+    # test that simulates a live gateway (the blocker case) still works while the real host's
+    # gateways stay invisible.
+    monkeypatch.setattr(gm, "_own_gateway_pid", lambda home, owner=None: gm._live_gateway_pid(home))
+    monkeypatch.setattr(gm, "_host_gateway_owner", lambda: None)
     monkeypatch.setenv("OPENAI_API_KEY", "launch-key")
     runner = GatewayRunner(GatewayConfig(multiplex_profiles=False))
     runner._running = True

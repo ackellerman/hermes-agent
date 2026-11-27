@@ -7,10 +7,16 @@ logger = logging.getLogger("gateway.run")
 
 
 def _served_homes(config) -> dict:
-    """``{normalized name: runtime home}`` for the seats this gateway serves."""
+    """``{normalized name: runtime home or None}`` for the seats this gateway serves.
+
+    A seat the reservation names with no home of its own (the launch profile's) maps to ``None``:
+    it is served, and its home is the launch one the resolve below falls back to.
+    """
     from gateway.run import _multiplex_profile_homes
     from hermes_cli.profiles import normalize_profile_name
-    return {normalize_profile_name(name): Path(home) for name, home in _multiplex_profile_homes(config)}
+    return {normalize_profile_name(name): (Path(home) if home else None)
+            for name, home in _multiplex_profile_homes(config)}
+
 
 
 def resolve_profile_home_for_source(runner, source) -> Path:
@@ -41,13 +47,14 @@ def resolve_profile_home_for_source(runner, source) -> Path:
         if not name:
             name = get_active_profile_name() or "default"
         profile_dir = get_profile_dir(name)
-        served_home = None
-        if explicit_profile and multiplexed:
-            served_home = _served_homes(config).get(normalize_profile_name(name))
-        if explicit_profile and multiplexed and served_home is None:
+        # Membership, not the home's value: a served seat whose reservation carries no home of its
+        # own (the launch profile's) is served, and falls through to the launch-home resolution.
+        served = _served_homes(config) if (explicit_profile and multiplexed) else {}
+        if explicit_profile and multiplexed and normalize_profile_name(name) not in served:
             logger.warning("Refusing source %s/%s: profile %r is not served by this gateway",
                            *where, explicit_profile)
             raise ProfileRouteRejected(explicit_profile, explicit_profile)
+        served_home = served.get(normalize_profile_name(name)) if served else None
         if served_home is not None:
             # A multiplex seat is served from the runtime home the reservation names, which need not
             # sit under <HERMES_HOME>/profiles/ (a custom home); a seat whose home is gone stays served
