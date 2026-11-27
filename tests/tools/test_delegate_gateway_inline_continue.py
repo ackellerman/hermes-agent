@@ -125,6 +125,7 @@ def test_a_call_built_from_the_joined_schema_continues_the_child_inside_the_call
     # This session joins its delegations in the turn (the file's premise), so the call's own answer is
     # the joined result: it must name the same child continued, on the same conversation.
     assert again["results"][0]["subagent_id"] == follow_up["subagent_id"], again
+    assert "done: add tests" in again["results"][0]["summary"]
     assert model.turns[1]["session_id"] == model.turns[0]["session_id"]
     assert model.turns[1]["history"][-1]["content"] == "done: write parser"
 
