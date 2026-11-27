@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Optional
 
 from hermes_state_ids import new_session_id
 
+from gateway.fleet_pause import FLEET_PAUSE_REASON
+
 if TYPE_CHECKING:
     from gateway.session import SessionEntry, SessionSource
 
@@ -238,6 +240,10 @@ class SessionLifecycleMixin:
                     # A drain-timeout marker is more specific; keep it.
                     if entry.last_resume_marked_at is None:
                         entry.last_resume_marked_at = now
+                    if entry.resume_reason == FLEET_PAUSE_REASON:
+                        # The interrupted turn is re-run by the flagged resume turn: say so in
+                        # the note, and keep the seat's own mark (reason, note, stamps).
+                        entry.fleet_pause_interrupted = True
                 else:
                     entry.resume_pending = True
                     entry.resume_reason = "restart_interrupted"
@@ -260,26 +266,162 @@ class SessionLifecycleMixin:
             return True
         return self._update_all_entries_locked(_discard)
 
+    def _clear_resume_fields_locked(self, entry: SessionEntry) -> None:
+        """Reset every resume/fleet-pause field of *entry*; the caller holds ``_lock``.
+
+        Lock-free on purpose: ``SessionStore._lock`` is a plain ``threading.Lock``, so the
+        public methods below call this instead of each other. ``fleet_pause_resumed_at`` is
+        NOT reset here: it records the completion of a fleet-pause resume and outlives the mark.
+        """
+        entry.resume_pending = False
+        entry.resume_reason = None
+        entry.last_resume_marked_at = None
+        entry.resume_note = None
+        entry.fleet_pause_batch = None
+        entry.fleet_pause_marked_at = None
+        entry.fleet_pause_interrupted = False
+
     def mark_resume_pending(self, session_key: str, reason: str = "restart_timeout") -> bool:
         """Mark a session resumable after a restart interruption (keeps the session_id/transcript,
-        unlike ``suspend_session``). True if marked."""
+        unlike ``suspend_session``). True if marked; a ``fleet_pause`` mark keeps its own reason,
+        note, batch and stamps and only gains ``fleet_pause_interrupted``."""
         def _apply(entry: SessionEntry):
             if entry.suspended:  # never override an explicit ``suspended`` (hard forced-wipe)
                 return False
+            if entry.resume_pending and entry.resume_reason == FLEET_PAUSE_REASON \
+                    and reason != FLEET_PAUSE_REASON:
+                entry.fleet_pause_interrupted = True
+                return True
             entry.resume_pending = True
             entry.resume_reason = reason
             entry.last_resume_marked_at = _now()
         return self._update_entry(session_key, _apply)
 
-    def clear_resume_pending(self, session_key: str) -> bool:
-        """Clear the resume-pending flag after a successful resumed turn; True if cleared."""
-        def _apply(entry: SessionEntry):
-            if not entry.resume_pending:
+    def mark_fleet_pause(self, session_key: str, note: str, batch: Optional[str]) -> str:
+        """Register the seat's fleet-pause mark (the verb's ``mark``).
+
+        Returns ``"marked"``, ``"unknown"`` (no such entry) or ``"suspended"``. The mark keeps
+        the session resumable until the flagged resume turn, ``clear_fleet_pause`` or the 8 h
+        cap removes it; ``fleet_pause_marked_at`` is the cap's clock and is never re-stamped.
+        """
+        now = _now()
+        with self._lock:
+            entry = self._entry_locked(session_key)
+            if entry is None:
+                return "unknown"
+            if entry.suspended:
+                return "suspended"
+            entry.resume_pending = True
+            entry.resume_reason = FLEET_PAUSE_REASON
+            entry.resume_note = note
+            entry.fleet_pause_batch = batch
+            entry.last_resume_marked_at = now
+            entry.fleet_pause_marked_at = now
+            entry.fleet_pause_interrupted = False
+            entry.fleet_pause_resumed_at = None
+            self._save()
+        return "marked"
+
+    def clear_resume_pending(self, session_key: str, *, fleet_pause: bool = False) -> bool:
+        """Clear the resume-pending flag after a successful resumed turn; True if cleared.
+
+        On a ``fleet_pause`` mark and without ``fleet_pause=True`` the mark is KEPT (only the
+        seat's flag that a turn of it was cut off goes False: the finish of any turn means that
+        turn is no longer interrupted) and the call returns False. ``fleet_pause=True`` is the
+        public way to clear a ``fleet_pause`` mark, so no caller drops the seat's registration
+        by finishing an unrelated turn.
+        """
+        with self._lock:
+            entry = self._entry_locked(session_key)
+            if entry is None or not entry.resume_pending:
                 return False
-            entry.resume_pending = False
-            entry.resume_reason = None
-            entry.last_resume_marked_at = None
-        return self._update_entry(session_key, _apply)
+            if entry.resume_reason == FLEET_PAUSE_REASON and not fleet_pause:
+                entry.fleet_pause_interrupted = False
+                # ``_update_entry`` skips ``_save()`` when its mutator returns False, so this
+                # branch persists here: the flag above must reach disk.
+                self._save()
+                return False
+            self._clear_resume_fields_locked(entry)
+            self._save()
+        return True
+
+    def complete_fleet_pause_resume(self, session_key: str, turn_started_at: float) -> bool:
+        """Clear a fleet-pause mark when the turn that resumed it finished.
+
+        ``turn_started_at`` is the turn's epoch start: a mark set AFTER the turn started (the
+        seat re-registered during its own resume turn) describes newer work than that turn, so
+        it is kept and the call returns False. True when the mark was removed.
+        """
+        with self._lock:
+            entry = self._entry_locked(session_key)
+            if entry is None or not entry.resume_pending or entry.resume_reason != FLEET_PAUSE_REASON:
+                return False
+            marked_at = entry.fleet_pause_marked_at
+            if marked_at is not None and marked_at.timestamp() > turn_started_at:
+                return False
+            self._clear_resume_fields_locked(entry)
+            entry.fleet_pause_resumed_at = _now()
+            self._save()
+        return True
+
+    def clear_fleet_pause(self, session_key: str) -> bool:
+        """Remove a ``fleet_pause`` mark (the verb's ``clear``); True only if one was removed."""
+        with self._lock:
+            entry = self._entry_locked(session_key)
+            if entry is None or not entry.resume_pending or entry.resume_reason != FLEET_PAUSE_REASON:
+                return False
+            self._clear_resume_fields_locked(entry)
+            self._save()
+        return True
+
+    def restamp_fleet_pause_marks(self, max_age_secs) -> tuple[int, int]:
+        """Re-stamp every ``fleet_pause`` mark younger than *max_age_secs*, expire the rest.
+
+        Counts the 8 h cap from ``fleet_pause_marked_at`` (the seat's own registration) and
+        only moves ``last_resume_marked_at``, so boot freshness counts from this shutdown while
+        a resume that keeps failing still stops being retried 8 h after the mark. Returns
+        ``(restamped, expired)``.
+        """
+        now = _now()
+        restamped = 0
+        expired = 0
+        with self._lock:
+            self._ensure_loaded_locked()
+            for entry in self._entries.values():
+                if not entry.resume_pending or entry.resume_reason != FLEET_PAUSE_REASON:
+                    continue
+                marked_at = entry.fleet_pause_marked_at
+                if marked_at is not None and now.timestamp() - marked_at.timestamp() <= max_age_secs:
+                    entry.last_resume_marked_at = now
+                    restamped += 1
+                else:
+                    self._clear_resume_fields_locked(entry)
+                    expired += 1
+            if restamped or expired:
+                self._save()
+        return restamped, expired
+
+    def fleet_pause_entries(self, resumed_within_secs) -> list[dict]:
+        """The verb's ``list`` rows, sorted by session key.
+
+        A live mark reads ``{"session_key", "marked": True, "resumed_at": None}``; an unmarked
+        entry whose ``fleet_pause_resumed_at`` is within *resumed_within_secs* reads
+        ``{"session_key", "marked": False, "resumed_at": <epoch float>}``.
+        """
+        now_ts = _now().timestamp()
+        rows: list[dict] = []
+        with self._lock:
+            self._ensure_loaded_locked()
+            for session_key, entry in sorted(self._entries.items()):
+                if entry.resume_pending and entry.resume_reason == FLEET_PAUSE_REASON:
+                    rows.append({"session_key": session_key, "marked": True, "resumed_at": None})
+                elif not entry.resume_pending and entry.fleet_pause_resumed_at is not None \
+                        and now_ts - entry.fleet_pause_resumed_at.timestamp() <= resumed_within_secs:
+                    rows.append({
+                        "session_key": session_key, "marked": False,
+                        "resumed_at": entry.fleet_pause_resumed_at.timestamp(),
+                    })
+        return rows
 
     def prune_old_entries(self, max_age_days: int) -> int:
         """Drop routing entries idle (by ``updated_at``) for more than max_age_days; suspended

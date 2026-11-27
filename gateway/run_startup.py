@@ -649,8 +649,13 @@ class GatewayStartupMixin(GatewayStartupSttMixin, GatewayStartupProbeMixin):
             _resume_state.turn.started_ts = time.time()
             note_running_chat_owner(self, entry.session_key, source)  # this loop runs in the launch scope
             self._persist_active_agents()
-            # Empty-text internal event: the _is_resume_pending branch prepends the reason-aware note.
+            # Empty-text internal event: the flagged fleet-pause resume branch, or the
+            # _is_resume_pending branch, prepends the reason-aware note.
             event = MessageEvent(text="", message_type=MessageType.TEXT, source=source, internal=True)
+            if entry.resume_reason == "fleet_pause":
+                # Only this scheduler can flag a turn as the fleet-pause wake: no note and no
+                # clear happens on any other turn of a marked session.
+                event.metadata["fleet_pause_resume"] = True
             task = self._retain_background_task(
                 asyncio.create_task(self._run_startup_resume_event(adapter, event, entry.session_key))
             )

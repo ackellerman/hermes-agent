@@ -18,6 +18,9 @@ class TurnContext:
     # read-only turn identity / wiring
     source: Any = None
     reply_expected: Optional[bool] = None
+    # This turn is the wake of a ``fleet_pause`` mark (``event.metadata["fleet_pause_resume"]``
+    # on an internal event): it gets the seat's fleet-pause note and clears the mark when done.
+    fleet_pause_resume: bool = False
     # Scheduled heartbeats are proactive work, not replies to the source message that
     # registered the watch.  Their routine delivery surfaces stay quiet.
     scheduled_heartbeat: bool = False

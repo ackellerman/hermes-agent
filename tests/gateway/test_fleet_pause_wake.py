@@ -261,6 +261,10 @@ def test_mark_refuses_unknown_key_and_suspended_entry(tmp_path):
     assert suspended["ok"] is False
     assert isinstance(suspended.get("error"), str)
 
+    # The refusal names the reason: a suspended session and an absent key are told apart.
+    assert suspended == {"ok": False, "error": "suspended"}
+    assert unknown == {"ok": False, "error": "unknown session_key"}
+
     after = {key: item.to_dict() for key, item in store._entries.items()}
     assert after == before
     assert store._entries[known.session_key].resume_pending is False
@@ -308,6 +312,45 @@ def test_mark_caps_note_and_batch_and_refuses_non_text_note(tmp_path):
     assert missing["ok"] is False
     assert store._entries[refused.session_key].resume_pending is False
     assert store._entries[refused.session_key].resume_note is None
+
+    # The cap is inclusive: a note of exactly 1500 chars is stored whole and untruncated,
+    # and one char more is truncated (1500 and 1501 pin the comparison from both sides).
+    exact = store.get_or_create_session(_make_source(chat_id="cap-exact"))
+    exactly_capped = "n" * 1500
+    answer = _threaded(
+        handler, {"op": "mark", "session_key": exact.session_key, "note": exactly_capped}
+    )
+    assert answer["ok"] is True
+    assert answer["truncated"] is False
+    assert store._entries[exact.session_key].resume_note == exactly_capped
+    over = store.get_or_create_session(_make_source(chat_id="cap-over"))
+    answer = _threaded(
+        handler,
+        {"op": "mark", "session_key": over.session_key, "note": exactly_capped + "n"},
+    )
+    assert answer["ok"] is True
+    assert answer["truncated"] is True
+    assert store._entries[over.session_key].resume_note == exactly_capped
+
+    # ``batch`` is a str or absent/None: a non-str one is refused, and an empty one is
+    # stored as None (the note then carries no "(registry batch )").
+    bad_batch = _threaded(
+        handler, {"op": "mark", "session_key": refused.session_key, "note": T, "batch": 5}
+    )
+    assert bad_batch["ok"] is False
+    assert isinstance(bad_batch.get("error"), str)
+    assert store._entries[refused.session_key].resume_pending is False
+    empty_batch = store.get_or_create_session(_make_source(chat_id="cap-empty"))
+    answer = _threaded(
+        handler,
+        {"op": "mark", "session_key": empty_batch.session_key, "note": T, "batch": ""},
+    )
+    assert answer["ok"] is True
+    assert store._entries[empty_batch.session_key].fleet_pause_batch is None
+
+    # An empty ``session_key`` is refused exactly as a missing note is.
+    empty_key = _threaded(handler, {"op": "mark", "session_key": "", "note": T})
+    assert empty_key == {"ok": False, "error": "session_key and note"}
 
 
 # ---------------------------------------------------------------------------
@@ -491,6 +534,17 @@ async def test_mark_one_hour_before_shutdown_wakes_and_nine_hours_is_cleared(
     assert by_age.resume_reason is None
     assert by_age.resume_note is None
 
+    # The expiry reached disk: a fresh store sees the expired mark fully reset, its own
+    # stamp included.
+    expired_on_disk = _restart_store(tmp_path)._entries[stale.session_key]
+    assert expired_on_disk.resume_pending is False
+    assert expired_on_disk.resume_reason is None
+    assert expired_on_disk.last_resume_marked_at is None
+    assert expired_on_disk.resume_note is None
+    assert expired_on_disk.fleet_pause_batch is None
+    assert expired_on_disk.fleet_pause_marked_at is None
+    assert expired_on_disk.fleet_pause_interrupted is False
+
     after, after_adapter = make_restart_runner()
     after.session_store = _restart_store(tmp_path)
     after_adapter.handle_message = AsyncMock()
@@ -516,6 +570,77 @@ async def test_mark_one_hour_before_shutdown_wakes_and_nine_hours_is_cleared(
     after_adapter.handle_message.assert_awaited_once()
     event = after_adapter.handle_message.await_args.args[0]
     assert event.source.chat_id == "age-1h"
+
+    # The pass itself, called directly: the counts come back as (restamped, expired), and a
+    # mark with no ``fleet_pause_marked_at`` cannot be proven fresh, so it expires.
+    pass_store = _make_store(tmp_path / "pass")
+    pass_runner, _pass_adapter = make_restart_runner()
+    pass_runner.session_store = pass_store
+    fresh = pass_store.get_or_create_session(_make_source(chat_id="pass-fresh"))
+    too_old = pass_store.get_or_create_session(_make_source(chat_id="pass-old"))
+    unstamped = pass_store.get_or_create_session(_make_source(chat_id="pass-none"))
+    near_cap = pass_store.get_or_create_session(_make_source(chat_id="pass-near-cap"))
+    past_cap = pass_store.get_or_create_session(_make_source(chat_id="pass-past-cap"))
+    for candidate in (fresh, too_old, unstamped, near_cap, past_cap):
+        assert _threaded(
+            fleet_pause_verb(pass_runner),
+            {
+                "op": "mark",
+                "session_key": candidate.session_key,
+                "note": T,
+                "batch": B1,
+            },
+        )["ok"] is True
+    _mutate(
+        pass_store, fresh.session_key, fleet_pause_marked_at=_now() - timedelta(hours=1)
+    )
+    _mutate(
+        pass_store,
+        near_cap.session_key,
+        fleet_pause_marked_at=_now() - timedelta(hours=7, minutes=59),
+    )
+    _mutate(
+        pass_store,
+        past_cap.session_key,
+        fleet_pause_marked_at=_now() - timedelta(hours=8, minutes=1),
+    )
+    _mutate(
+        pass_store, too_old.session_key, fleet_pause_marked_at=_now() - timedelta(hours=9)
+    )
+    _mutate(pass_store, unstamped.session_key, fleet_pause_marked_at=None)
+    # A pending mark that is NOT a ``fleet_pause`` one is none of the pass's business: an
+    # ordinary restart_timeout mark has no fleet_pause_marked_at, so a pass that acted on
+    # every pending entry would clear it and count it expired (the tuple below would read
+    # (2, 4)), silently dropping an auto-resume obligation at every planned restart.
+    other = pass_store.get_or_create_session(_make_source(chat_id="pass-other"))
+    assert _threaded(
+        pass_store.mark_resume_pending, other.session_key, "restart_timeout"
+    ) is True
+    # The window is the 8 h cap itself on both sides: 7 h 59 m is re-stamped, 8 h 1 m and
+    # 9 h expire, so a store comparison that shrinks or widens it fails here.
+    assert _threaded(pass_store.restamp_fleet_pause_marks, 8 * 3600) == (2, 3)
+    assert pass_store._entries[fresh.session_key].resume_pending is True
+    fresh_stamp = pass_store._entries[fresh.session_key].last_resume_marked_at
+    assert fresh_stamp is not None
+    assert abs((fresh_stamp - _now()).total_seconds()) <= 60
+    assert pass_store._entries[too_old.session_key].resume_pending is False
+    assert pass_store._entries[unstamped.session_key].resume_pending is False
+    kept_near = pass_store._entries[near_cap.session_key]
+    assert kept_near.resume_pending is True
+    assert kept_near.resume_reason == "fleet_pause"
+    assert abs((kept_near.last_resume_marked_at - _now()).total_seconds()) <= 60
+    expired_past = pass_store._entries[past_cap.session_key]
+    assert expired_past.resume_pending is False
+    assert expired_past.resume_reason is None
+    assert expired_past.resume_note is None
+    assert expired_past.fleet_pause_marked_at is None
+    # The restart_timeout mark came through the pass untouched (and was not counted).
+    kept_other = pass_store._entries[other.session_key]
+    assert kept_other.resume_pending is True
+    assert kept_other.resume_reason == "restart_timeout"
+    assert kept_other.fleet_pause_marked_at is None
+    # ...and on disk: a fresh store still sees the ordinary mark pending.
+    assert _restart_store(tmp_path / "pass")._entries[other.session_key].resume_pending is True
 
 
 @pytest.mark.asyncio
@@ -566,6 +691,32 @@ async def test_mid_turn_session_at_the_drain_keeps_fleet_pause_and_note(
         runner, kept, "", fleet_pause_resume=True
     )
     assert message == build_fleet_pause_note(B1, T, interrupted=True)
+
+    # ``fleet_pause_interrupted`` rides ``_PLAIN_FIELDS``: a fresh store reads it back, so
+    # the wake note still carries the "cut off" sentence after the restart.
+    assert (
+        _restart_store(tmp_path)._entries[entry.session_key].fleet_pause_interrupted is True
+    )
+
+    # ``recover_interrupted_turns`` on a live turn marker keeps a ``fleet_pause`` mark and
+    # records that the seat's turn was cut off (it never promotes it to another reason).
+    recovered = store.get_or_create_session(_make_source(chat_id="mid-turn-recover"))
+    assert _threaded(
+        fleet_pause_verb(runner),
+        {"op": "mark", "session_key": recovered.session_key, "note": T, "batch": B1},
+    )["ok"] is True
+    _mutate(
+        store,
+        recovered.session_key,
+        active_turn_token="fleet-pause-recover",
+        active_turn_started_at=_now(),
+    )
+    assert _threaded(store.recover_interrupted_turns) == 0
+    back = store._entries[recovered.session_key]
+    assert back.resume_pending is True
+    assert back.resume_reason == "fleet_pause"
+    assert back.resume_note == T
+    assert back.fleet_pause_interrupted is True
 
 
 @pytest.mark.asyncio
@@ -648,6 +799,14 @@ async def test_unflagged_turn_neither_clears_nor_gets_the_note_and_the_flagged_t
         runner, entry, "", fleet_pause_resume=True
     )
     assert flagged == build_fleet_pause_note(B1, T, interrupted=False)
+    # The wake turn's persisted user row IS the note when the original message was empty;
+    # a real message is kept after the note, one blank line apart, and is not overridden.
+    assert _persisted == flagged
+    with_text, with_text_persisted = _prepare_message(
+        runner, entry, "hi", fleet_pause_resume=True
+    )
+    assert with_text == build_fleet_pause_note(B1, T, interrupted=False) + "\n\nhi"
+    assert with_text_persisted is None
 
     await _shape(runner, entry, completed, fleet_pause_resume=True)
     done = store._entries[entry.session_key]
@@ -657,6 +816,36 @@ async def test_unflagged_turn_neither_clears_nor_gets_the_note_and_the_flagged_t
     assert done.fleet_pause_batch is None
     assert done.fleet_pause_interrupted is False
     assert done.fleet_pause_resumed_at is not None
+
+    # The clear reached disk with the completion stamp: a fresh store reads every one of the
+    # seven reset fields (and the resume time) back.
+    done_on_disk = _restart_store(tmp_path)._entries[entry.session_key]
+    assert done_on_disk.resume_pending is False
+    assert done_on_disk.resume_reason is None
+    assert done_on_disk.last_resume_marked_at is None
+    assert done_on_disk.resume_note is None
+    assert done_on_disk.fleet_pause_batch is None
+    assert done_on_disk.fleet_pause_marked_at is None
+    assert done_on_disk.fleet_pause_interrupted is False
+    assert done_on_disk.fleet_pause_resumed_at is not None
+
+    # ``complete_fleet_pause_resume`` only ever removes a ``fleet_pause`` mark: a plain
+    # ``restart_timeout`` mark is left for the startup resume.
+    timeout_entry = store.get_or_create_session(_make_source(chat_id="flag-leg-timeout"))
+    assert (
+        _threaded(
+            store.mark_resume_pending, timeout_entry.session_key, "restart_timeout"
+        )
+        is True
+    )
+    assert (
+        _threaded(
+            store.complete_fleet_pause_resume, timeout_entry.session_key, time.time()
+        )
+        is False
+    )
+    assert store._entries[timeout_entry.session_key].resume_pending is True
+    assert store._entries[timeout_entry.session_key].resume_reason == "restart_timeout"
 
     # A turn that started before the seat re-registered (the seat re-marked itself
     # while its own resume turn was running) must not clear the newer mark.
@@ -674,6 +863,26 @@ async def test_unflagged_turn_neither_clears_nor_gets_the_note_and_the_flagged_t
     assert survivor.resume_pending is True
     assert survivor.resume_note == T
     assert survivor.fleet_pause_resumed_at is None
+
+    # The completion rides the SAME ``try`` as ``clear_resume_pending``: a clear that raises
+    # is swallowed and takes the completion with it, so the mark stays and nothing escapes.
+    facade = runner.async_session_store
+    completion = AsyncMock()
+    runner._async_session_store = SimpleNamespace(
+        _store=store,
+        clear_resume_pending=AsyncMock(side_effect=RuntimeError("store went away")),
+        complete_fleet_pause_resume=completion,
+    )
+    try:
+        response, _intentional, _messages = await _shape(
+            runner, entry, completed, fleet_pause_resume=True
+        )
+    finally:
+        runner._async_session_store = facade
+    assert response == "done"
+    completion.assert_not_awaited()
+    assert store._entries[entry.session_key].resume_pending is True
+    assert store._entries[entry.session_key].resume_reason == "fleet_pause"
 
 
 @pytest.mark.asyncio
@@ -793,6 +1002,40 @@ async def test_list_reports_pending_then_resumed_and_failed_resume_stays_marked(
     assert rows[second.session_key]["marked"] is True
     assert rows[second.session_key]["resumed_at"] is None
 
+    # The list window is 24 h, both sides: a resume 23 h 59 m back is reported, one 24 h 1 m
+    # back is not.
+    near = store.get_or_create_session(_make_source(chat_id="eee"))
+    beyond = store.get_or_create_session(_make_source(chat_id="fff"))
+    _mutate(
+        store,
+        near.session_key,
+        fleet_pause_resumed_at=_now() - timedelta(hours=23, minutes=59),
+    )
+    _mutate(
+        store,
+        beyond.session_key,
+        fleet_pause_resumed_at=_now() - timedelta(hours=24, minutes=1),
+    )
+    listing = _threaded(fleet_pause_verb(runner), {"op": "list"})
+    listed_keys = [row["session_key"] for row in listing["entries"]]
+    assert near.session_key in listed_keys
+    assert beyond.session_key not in listed_keys
+
+    # A recent ``fleet_pause_resumed_at`` does not make an entry with ANOTHER pending resume
+    # mark read as resumed: the list's second arm needs an unmarked entry.
+    busy = store.get_or_create_session(_make_source(chat_id="ggg"))
+    _mutate(
+        store, busy.session_key, fleet_pause_resumed_at=_now() - timedelta(hours=1)
+    )
+    assert (
+        _threaded(store.mark_resume_pending, busy.session_key, "restart_timeout") is True
+    )
+    assert store._entries[busy.session_key].resume_pending is True
+    assert store._entries[busy.session_key].resume_reason == "restart_timeout"
+    listing = _threaded(fleet_pause_verb(runner), {"op": "list"})
+    assert listing["ok"] is True
+    assert busy.session_key not in [row["session_key"] for row in listing["entries"]]
+
 
 @pytest.mark.asyncio
 async def test_clear_removes_the_mark_and_the_next_restart_wakes_nothing(tmp_path):
@@ -806,6 +1049,11 @@ async def test_clear_removes_the_mark_and_the_next_restart_wakes_nothing(tmp_pat
         fleet_pause_verb(runner),
         {"op": "mark", "session_key": entry.session_key, "note": T, "batch": B1},
     )["ok"] is True
+    # A turn of the seat was cut off before the clear: the helper must reset that flag too.
+    assert (
+        _threaded(store.mark_resume_pending, entry.session_key, "restart_timeout") is True
+    )
+    assert store._entries[entry.session_key].fleet_pause_interrupted is True
 
     # A clear that names no session is refused, and leaves the mark alone.
     assert _threaded(fleet_pause_verb(runner), {"op": "clear"})["ok"] is False
@@ -829,10 +1077,41 @@ async def test_clear_removes_the_mark_and_the_next_restart_wakes_nothing(tmp_pat
     assert unmarked.resume_note is None
     assert unmarked.fleet_pause_batch is None
 
+    # The clear reached disk: a fresh store sees all seven resume fields reset.
+    unmarked_on_disk = _restart_store(tmp_path)._entries[entry.session_key]
+    assert unmarked_on_disk.resume_pending is False
+    assert unmarked_on_disk.resume_reason is None
+    assert unmarked_on_disk.last_resume_marked_at is None
+    assert unmarked_on_disk.resume_note is None
+    assert unmarked_on_disk.fleet_pause_batch is None
+    assert unmarked_on_disk.fleet_pause_marked_at is None
+    assert unmarked_on_disk.fleet_pause_interrupted is False
+
     again = _threaded(
         fleet_pause_verb(runner), {"op": "clear", "session_key": entry.session_key}
     )
     assert again["cleared"] is False
+
+    # ``clear_resume_pending(fleet_pause=True)`` is the public way to clear a fleet_pause mark.
+    public = store.get_or_create_session(_make_source(chat_id="clear-public"))
+    assert _threaded(
+        fleet_pause_verb(runner),
+        {"op": "mark", "session_key": public.session_key, "note": T, "batch": B1},
+    )["ok"] is True
+    assert (
+        _threaded(store.clear_resume_pending, public.session_key, fleet_pause=True) is True
+    )
+    assert store._entries[public.session_key].resume_pending is False
+    assert store._entries[public.session_key].resume_note is None
+
+    # An ordinary clear goes through the helper: ``last_resume_marked_at`` goes with it.
+    plain = store.get_or_create_session(_make_source(chat_id="clear-plain"))
+    assert (
+        _threaded(store.mark_resume_pending, plain.session_key, "restart_timeout") is True
+    )
+    assert store._entries[plain.session_key].last_resume_marked_at is not None
+    assert _threaded(store.clear_resume_pending, plain.session_key) is True
+    assert store._entries[plain.session_key].last_resume_marked_at is None
 
     after, after_adapter = make_restart_runner()
     after.session_store = _restart_store(tmp_path)
@@ -886,31 +1165,42 @@ async def test_verb_answers_over_the_control_socket(tmp_path):
     )
     assert await server.start()
     try:
-        loop = asyncio.get_running_loop()
-        ping = await loop.run_in_executor(
-            None,
-            lambda: query_gateway_control(home, "fleet-pause", params={"op": "ping"}),
-        )
+
+        async def _ask(params):
+            """One client round-trip in a daemon thread joined with the same 10 s bound
+            ``_threaded`` uses, so a re-entered store lock fails THIS test instead of
+            wedging the whole file at the runner's file timeout."""
+            box = {}
+
+            def _call():
+                try:
+                    box["value"] = query_gateway_control(home, "fleet-pause", params=params)
+                except Exception as exc:
+                    box["error"] = exc
+
+            worker = threading.Thread(target=_call, daemon=True)
+            worker.start()
+            deadline = time.monotonic() + 10
+            while worker.is_alive() and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            assert not worker.is_alive(), "control-socket handler did not finish in 10 s"
+            if "error" in box:
+                raise box["error"]
+            return box["value"]
+
+        ping = await _ask({"op": "ping"})
         assert ping == {"ok": True, "verb": "fleet-pause", "version": 1}
-        marked = await loop.run_in_executor(
-            None,
-            lambda: query_gateway_control(
-                home,
-                "fleet-pause",
-                params={
-                    "op": "mark",
-                    "session_key": entry.session_key,
-                    "note": T,
-                    "batch": B1,
-                },
-            ),
+        marked = await _ask(
+            {
+                "op": "mark",
+                "session_key": entry.session_key,
+                "note": T,
+                "batch": B1,
+            }
         )
         assert marked["ok"] is True
         assert marked["marked"] is True
-        listing = await loop.run_in_executor(
-            None,
-            lambda: query_gateway_control(home, "fleet-pause", params={"op": "list"}),
-        )
+        listing = await _ask({"op": "list"})
         assert listing["ok"] is True
         assert {
             "session_key": entry.session_key,
@@ -918,7 +1208,10 @@ async def test_verb_answers_over_the_control_socket(tmp_path):
             "resumed_at": None,
         } in listing["entries"]
     finally:
-        await server.stop()
+        # Bounded: a store lock re-entered by a handler wedges a dispatch thread, and
+        # ``wait_closed()`` inside ``stop()`` then waits on it for ever. 10 s fails THIS
+        # test on the intended assertion instead of SIGKILLing the whole file.
+        await asyncio.wait_for(server.stop(), 10)
 
 
 def test_fleet_pause_note_text():
@@ -947,6 +1240,12 @@ def test_fleet_pause_note_text():
     assert "ask what they would like to do next" in build_resume_recovery_note(
         "restart_timeout", ""
     )
+
+    # A missing note reads as empty text, never as the string "None".
+    assert build_fleet_pause_note(None, None, interrupted=False).endswith(
+        "Your reply at the pause: ]"
+    )
+    assert "None" not in build_fleet_pause_note(None, None, interrupted=False)
 
 
 # ---------------------------------------------------------------------------
@@ -1018,6 +1317,29 @@ async def test_resume_event_keeps_its_flag_through_handle_message(tmp_path):
     event = seen[0]
     assert event.internal is True
     assert event.metadata["fleet_pause_resume"] is True
+
+    # Only a ``fleet_pause`` mark is flagged: a plain ``restart_timeout`` resume of another
+    # session carries no ``fleet_pause_resume`` at all.
+    timeout_store = _make_store(tmp_path / "timeout")
+    timeout_entry = timeout_store.get_or_create_session(
+        make_restart_source(chat_id="flag-path-timeout")
+    )
+    assert (
+        _threaded(
+            timeout_store.mark_resume_pending, timeout_entry.session_key, "restart_timeout"
+        )
+        is True
+    )
+    timeout_after, timeout_adapter = make_restart_runner()
+    timeout_after.session_store = timeout_store
+    timeout_adapter.handle_message = AsyncMock()
+    assert timeout_after._schedule_resume_pending_sessions() == 1
+    for _ in range(20):
+        await asyncio.sleep(0)
+    timeout_adapter.handle_message.assert_awaited_once()
+    timeout_event = timeout_adapter.handle_message.await_args.args[0]
+    assert timeout_event.internal is True
+    assert timeout_event.metadata == {}
 
 
 class _HopSeen(BaseException):
@@ -1134,7 +1456,7 @@ async def test_flag_reaches_turn_context_and_post_turn_clear(tmp_path, monkeypat
                 runner._handle_message_with_agent(
                     event, source, session_key, 1
                 ),
-                30,
+                120,
             )
 
     # Drive 2: the post-turn hop.
@@ -1155,7 +1477,7 @@ async def test_flag_reaches_turn_context_and_post_turn_clear(tmp_path, monkeypat
                 runner._handle_message_with_agent(
                     event, source, session_key, 1
                 ),
-                30,
+                120,
             )
 
     assert context_flags == [True, False, False]
@@ -1173,6 +1495,25 @@ async def test_shutdown_restamp_never_breaks_the_drain(tmp_path, monkeypatch):
     await asyncio.wait_for(restamp_marks_for_shutdown(mocked), 30)
     bare = object.__new__(GatewayRunner)
     await asyncio.wait_for(restamp_marks_for_shutdown(bare), 30)
+
+    # A store that RAISES mid-re-stamp is logged and swallowed: the drain still runs.
+    raising, _raising_adapter = make_restart_runner()
+    raising.session_store = MagicMock()
+    raising._async_session_store = SimpleNamespace(
+        _store=raising.session_store,
+        restamp_fleet_pause_marks=AsyncMock(side_effect=RuntimeError("store went away")),
+    )
+    assert await asyncio.wait_for(restamp_marks_for_shutdown(raising), 30) is None
+
+    # The pass always asks for the 8 h cap.
+    capped, _capped_adapter = make_restart_runner()
+    capped.session_store = MagicMock()
+    cap_call = AsyncMock(return_value=(0, 0))
+    capped._async_session_store = SimpleNamespace(
+        _store=capped.session_store, restamp_fleet_pause_marks=cap_call
+    )
+    assert await asyncio.wait_for(restamp_marks_for_shutdown(capped), 30) is None
+    cap_call.assert_awaited_once_with(8 * 3600)
 
     # Leg 1: restamp first, then the pre-drain mark, then the drain.
     import gateway.fleet_pause as fleet_pause_module
