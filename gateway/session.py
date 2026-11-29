@@ -556,6 +556,19 @@ class SessionEntry:
     # None means nobody toggled it (new, branched, reset, migrated, cron entries, and every conversation
     # boundary, ``_clear_session_boundary_security_state``), so the session's launch policy applies.
     yolo: Optional[bool] = None
+    # Fleet-pause state, written by the ``fleet-pause`` verb and cleared only by the flagged
+    # resume turn, the verb's ``clear``, or the 8 h cap. ``resume_note`` is the seat's own
+    # held reply and ``fleet_pause_batch`` the registry batch it paused for; both ride the
+    # note built by ``gateway.fleet_pause.build_fleet_pause_note``. ``fleet_pause_marked_at``
+    # is the verb's mark time and is NEVER re-stamped (it dates the 8 h cap);
+    # ``fleet_pause_interrupted`` says a turn of the seat was cut off; ``fleet_pause_resumed_at``
+    # is when a flagged resume turn completed, so ``list`` can report it.
+    # Appended after ``yolo`` (defaulted) so positional construction keeps its meaning.
+    resume_note: Optional[str] = None
+    fleet_pause_batch: Optional[str] = None
+    fleet_pause_marked_at: Optional[datetime] = None
+    fleet_pause_interrupted: bool = False
+    fleet_pause_resumed_at: Optional[datetime] = None
 
     # Fields (de)serialized verbatim, in wire order (``from_dict`` reads them with
     # ``data.get(name, <dataclass default>)``), split around the three ISO-datetime/token keys.
@@ -563,6 +576,7 @@ class SessionEntry:
         "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
         "total_tokens", "last_prompt_tokens", "estimated_cost_usd", "cost_status",
         "expiry_finalized", "suspended", "resume_pending", "resume_reason",
+        "resume_note", "fleet_pause_batch", "fleet_pause_interrupted",
     )
     _RESET_FIELDS = (
         "is_fresh_reset", "was_auto_reset", "auto_reset_reason", "reset_had_activity",
@@ -581,6 +595,8 @@ class SessionEntry:
         # ``yolo`` keeps the pre-tri-state meaning (ON only) for older readers; ``yolo_toggle`` is authoritative.
         result["yolo"], result["yolo_toggle"] = self.yolo is True, self.yolo
         result["last_resume_marked_at"] = _iso(self.last_resume_marked_at)
+        result["fleet_pause_marked_at"] = _iso(self.fleet_pause_marked_at)
+        result["fleet_pause_resumed_at"] = _iso(self.fleet_pause_resumed_at)
         result["active_turn_token"] = self.active_turn_token
         result["active_turn_started_at"] = _iso(self.active_turn_started_at)
         result.update((name, getattr(self, name)) for name in self._RESET_FIELDS)
@@ -634,6 +650,8 @@ class SessionEntry:
             display_name=data.get("display_name"), platform=platform,
             chat_type=data.get("chat_type", "dm"), metadata=dict(data.get("metadata") or {}),
             last_resume_marked_at=_parse_iso(data.get("last_resume_marked_at")),
+            fleet_pause_marked_at=_parse_iso(data.get("fleet_pause_marked_at")),
+            fleet_pause_resumed_at=_parse_iso(data.get("fleet_pause_resumed_at")),
             active_turn_token=token, active_turn_started_at=started_at,
             model_override=sanitize_model_override(data.get("model_override")),
             prompt_pin=sanitize_prompt_pin(data.get("prompt_pin")),

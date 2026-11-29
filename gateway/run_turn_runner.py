@@ -1000,6 +1000,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             _auto_continue_freshness_window, _is_fresh_gateway_interruption,
             _last_transcript_timestamp, _prepare_resume_pending_message, build_resume_recovery_note,
         )
+        from gateway.fleet_pause import build_fleet_pause_note
         ctx = self._ctx
         persist_override: Optional[Any] = ctx.persist_user_message
         from gateway.session_cli_turn import cli_turn
@@ -1023,13 +1024,31 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 entry = self._runner.session_store._entries.get(ctx.session_key)
         resume_pending = entry is not None and getattr(entry, "resume_pending", False)
         resume_reason = (getattr(entry, "resume_reason", None) or "restart_timeout") if resume_pending else None
+        # A ``fleet_pause`` mark is resumed only by the flagged turn the start scheduler builds
+        # (``event.metadata["fleet_pause_resume"]``): any other turn on the session counts as not
+        # resume-pending, so it gets neither the recovery note nor the safety net and clears
+        # nothing (the tool-tail branch below is untouched).
+        fleet_pause_mark = bool(resume_pending and getattr(entry, "resume_reason", None) == "fleet_pause")
+        fleet_pause_turn = bool(ctx.fleet_pause_resume)
+        if fleet_pause_mark and not fleet_pause_turn:
+            resume_pending, resume_reason = False, None
         # resume_pending freshness ALSO uses the restart watchdog's ``last_resume_marked_at`` (the true
         # interruption stamp): the transcript clock can be hours older for an active thread, and the
         # startup auto-resume turn has empty text, so gating on it alone yields a blank user message.
         mark_is_fresh = resume_pending and _is_fresh_gateway_interruption(
             getattr(entry, "last_resume_marked_at", None), window_secs=window,
         )
-        if resume_pending and (interruption_is_fresh or mark_is_fresh):
+        if fleet_pause_mark and fleet_pause_turn and entry is not None:
+            # The wake turn: the seat's own held reply (and its interrupted flag) become the note,
+            # prepended to any real message; with an empty message the note IS the persisted row,
+            # as ``_prepare_resume_pending_message`` does for the other reasons.
+            _fleet_original = ctx.message or ""
+            ctx.message = build_fleet_pause_note(
+                entry.fleet_pause_batch, entry.resume_note, interrupted=entry.fleet_pause_interrupted,
+            ) + (f"\n\n{_fleet_original}" if _fleet_original else "")
+            if not _fleet_original.strip():
+                persist_override = ctx.message
+        elif resume_pending and (interruption_is_fresh or mark_is_fresh):
             # Empty message = the startup auto-resume turn; there is no NEW user message.
             ctx.message, persist_override = _prepare_resume_pending_message(
                 resume_reason, ctx.message, interactive=self._resume_note_interactive(),
@@ -1051,6 +1070,12 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # user turn. Restricted to resume_pending sessions so caption-less image turns are untouched.
         if isinstance(ctx.message, str) and not ctx.message.strip() and resume_pending:
             ctx.message = build_resume_recovery_note(resume_reason, "", interactive=self._resume_note_interactive())
+        if fleet_pause_turn and not fleet_pause_mark and isinstance(ctx.message, str) and not ctx.message.strip():
+            # The mark was cleared between scheduling and this turn: the flag still means the
+            # model must not get a blank user turn.
+            ctx.message = build_resume_recovery_note(
+                "restart_timeout", "", interactive=self._resume_note_interactive(),
+            )
         return persist_override, ctx.persist_user_timestamp
 
     def _native_image_run_message(self):

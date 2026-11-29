@@ -80,6 +80,93 @@ def _payload_json_content(form_data):
     return None
 
 
+def _payload_json_field(form_data, key):
+    """Extract an arbitrary key from a FormData's payload_json field."""
+    for field in getattr(form_data, "_fields", []):
+        try:
+            type_opts = field[0]
+            value = field[2]
+        except (IndexError, TypeError):
+            continue
+        if type_opts.get("name") == "payload_json":
+            return json.loads(value).get(key)
+    return None
+
+
+def test_forum_thread_title_comes_from_caption():
+    """A forum post sent as a file+caption must be named from the caption.
+
+    `hermes send --to discord:<forum> --file x.md` carries the text as `caption`
+    and leaves `message` empty (captionable send path). Before this test the
+    thread name derived from `message` and every such post landed as the locale
+    placeholder "New Post", losing the title the author wrote.
+    """
+    chat_id = "999000333"
+    _remember_channel_is_forum(chat_id, True)  # avoid the live GET probe
+    doc = _tmpfile(".md")
+    title = "Research office close: 2026-11-28-adc-cpp-rfr017-o2-partial-saturation"
+    try:
+        session_ctx, calls = _session_with([_resp(200, {"id": "th1", "message": {"id": "sm1"}})])
+        with patch("aiohttp.ClientSession", return_value=session_ctx):
+            res = asyncio.run(
+                _standalone_send(
+                    _pconfig(),
+                    chat_id,
+                    "",
+                    media_files=[(doc, False)],
+                    caption=title,
+                )
+            )
+        assert res["success"] is True
+        assert len(calls) == 1
+        url, _json, data = calls[0]
+        assert url.endswith("/threads"), url
+        name = _payload_json_field(data, "name")
+        assert name == title, "forum thread name must come from the caption, got %r" % (name,)
+        assert name != "New Post"
+        # The starter message carries the same text (nested under "message" for a thread create).
+        for field in getattr(data, "_fields", []):
+            if field[0].get("name") == "payload_json":
+                starter = json.loads(field[2])["message"]
+                assert starter["content"] == title
+                break
+        else:
+            raise AssertionError("no payload_json in the thread-create form")
+    finally:
+        os.unlink(doc)
+
+
+
+def test_forum_missing_attachment_still_titles_and_bodies_from_caption():
+    """A caption-only forum send whose attachment is gone keeps title AND starter text.
+
+    `valid_media` is filtered by existence, so a missing file routes to the JSON
+    branch with `message` empty; the starter must fall back to the caption or the
+    post lands with a title and no body.
+    """
+    chat_id = "999000444"
+    _remember_channel_is_forum(chat_id, True)
+    title = "Research office close: 2026-11-28-adc-cpp-rfr023-ech-model-identity"
+    missing = "/nonexistent/office-draft.md"
+    session_ctx, calls = _session_with([_resp(200, {"id": "th2", "message": {"id": "sm2"}})])
+    with patch("aiohttp.ClientSession", return_value=session_ctx):
+        res = asyncio.run(
+            _standalone_send(
+                _pconfig(),
+                chat_id,
+                "",
+                media_files=[(missing, False)],
+                caption=title,
+            )
+        )
+    assert res["success"] is True
+    assert len(calls) == 1
+    url, payload, _data = calls[0]
+    assert url.endswith("/threads"), url
+    assert payload["name"] == title
+    assert payload["message"]["content"] == title
+
+
 def test_caption_rides_media_non_forum():
     chat_id = "999000111"
     _remember_channel_is_forum(chat_id, False)  # avoid the live GET probe

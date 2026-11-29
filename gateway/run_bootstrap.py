@@ -292,6 +292,7 @@ async def _start_gateway_start_control_socket(runner):
         from gateway.run_active_work_verb import active_work_verb
         from gateway.relay.link import relay_link_verb
         from gateway.drain_control import RESTART_WAIT_REASON
+        from gateway.fleet_pause import fleet_pause_verb
         descriptor = runner.session_runtime_descriptor
 
         def _identify_runtime():
@@ -369,6 +370,9 @@ async def _start_gateway_start_control_socket(runner):
                            "purge-profile-identity": purge_profile_identity_verb(runner),
                            # `hermes gateway stop/restart` refuse while this names live work.
                            "active-work": active_work_verb(runner, _main_loop),
+                           # A seat registers itself for the next planned restart; the boot
+                           # after it wakes exactly the marked sessions.
+                           "fleet-pause": fleet_pause_verb(runner),
                            # A plugin installed/enabled by another process loads now and re-wires the
                            # live adapters' handlers (#87770); tools/prompt still wait for the next session.
                            "reload-plugins": reload_plugins_verb(runner, _main_loop),

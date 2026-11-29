@@ -105,6 +105,7 @@ class GatewayTurnPersistenceMixin:
         _quick_key, run_generation, _run_start_session_id, _platform_name, _msg_start_time,
         persist_user_display_kind: Optional[str] = None,
         reply_expected: Optional[bool] = None,
+        fleet_pause_resume: bool = False,
     ):
         """Turn the raw agent result into the outbound text: sentinel/silence handling, response
         logging, resume-pending clear, empty-response normalization, and identity-guarded
@@ -172,6 +173,10 @@ class GatewayTurnPersistenceMixin:
             await self._clear_restart_failure_count(session_key)
             try:
                 await self.async_session_store.clear_resume_pending(session_key)
+                if fleet_pause_resume:
+                    # This turn WAS the fleet-pause wake: completing it removes the mark. The mark
+                    # survives a turn that started before the seat re-registered (the store keeps it).
+                    await self.async_session_store.complete_fleet_pause_resume(session_key, _msg_start_time)
             except Exception as _e:
                 logger.debug("clear_resume_pending failed for %s: %s", session_key, _e, exc_info=True)
 

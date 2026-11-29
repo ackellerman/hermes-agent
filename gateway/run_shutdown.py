@@ -1764,14 +1764,14 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         logger.info("Shutdown phase: notify_active_sessions done at +%.2fs", ctx.elapsed())
 
     async def _stop_drain_active_work(self, timeout: float, ctx: GatewayShutdownMixin._StopContext) -> None:
-        """Pre-mark resume_pending, drain agents/cron/API work into ``ctx``."""
+        """Re-stamp the fleet-pause marks, then pre-mark resume_pending (BEFORE the drain, so a mid-drain SIGKILL still leaves a durable marker) and drain agents/cron/API work into ``ctx``."""
         from gateway.run import GatewayRunner
-        # Pre-mark resume_pending BEFORE the drain so a mid-drain SIGKILL still leaves a durable marker.
+        from gateway.fleet_pause import restamp_marks_for_shutdown
+        await restamp_marks_for_shutdown(self)
         _pre_drain_keys = await GatewayRunner._mark_running_sessions_resume_pending(
             self, "pre-drain mark_resume_pending"
         )
-        _cron_at_start = self._active_cron_job_count()
-        _api_at_start = self._active_api_run_count()
+        _cron_at_start, _api_at_start = self._active_cron_job_count(), self._active_api_run_count()
         _deferred_at_start = ctx.deferred_count()
         _deleg_at_start = _active_async_delegation_count()
         # Cron floor clamped to the watchdog leash; getattr-guard for bare shutdown-path doubles.
