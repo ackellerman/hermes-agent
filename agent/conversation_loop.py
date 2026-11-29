@@ -1391,6 +1391,32 @@ def _set_engine_view_attributes(engine: Any, ttl_seconds: Optional[int], request
             raise
 
 
+def _bind_prompt_cache_state(engine: Any, agent: Any, *, logger: Any = None) -> None:
+    """Bind the prompt-cache clock to *engine* as two zero-argument callables.
+
+    ``engine.cache_state()`` answers ``"cold"``/``"warm"``/``"unknown"`` and ``engine.cache_tier_s()`` the
+    window's tier in seconds (``agent/prompt_cache_state.py``). EVERY engine gets them, not only one that
+    implements ``select_context``: the ctxpkg view asks before a pass and declines the cold offload, and
+    later work calls the module function directly. Each name is written in its own guard, so an engine that
+    refuses one (``__slots__``, a read-only property) still gets the other, and the debug line names the one
+    that stayed unbound instead of leaving it silently unknown.
+    """
+    if engine is None:
+        return
+    from functools import partial
+
+    from agent import prompt_cache_state
+
+    for name, read in (("cache_state", prompt_cache_state.cache_state),
+                       ("cache_tier_s", prompt_cache_state.cache_tier_s)):
+        try:
+            setattr(engine, name, partial(read, agent))
+        except Exception:
+            if logger is not None:
+                logger.debug("Context engine refused the cache state callable %s (session=%s)", name,
+                             getattr(agent, "session_id", None) or "-")
+
+
 def _apply_context_engine_selection(
     agent: Any, api_messages: list[dict[str, Any]], conversation_messages: list[dict[str, Any]],
     incoming_message: Optional[dict[str, Any]], *, logger: Any,
@@ -1398,6 +1424,9 @@ def _apply_context_engine_selection(
     """Run the optional per-turn ``ContextEngine.select_context()`` hook, fail-open: any
     exception or invalid return yields ``api_messages`` unchanged; history is never mutated."""
     engine = getattr(agent, "context_compressor", None)
+    # Before the early return: the cache-state callables are not part of the view hook, so a seat that does
+    # not serve the view (or an engine that declines it) still has them for its own offload decision.
+    _bind_prompt_cache_state(engine, agent, logger=logger)
     if not _engine_overrides_hook(engine, "select_context"):
         return api_messages
 

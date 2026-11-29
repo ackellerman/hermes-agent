@@ -943,10 +943,33 @@ def prompt_cache_warming_disabled(agent: Any) -> bool:
     return warmer is not None and warmer.warming_disabled
 
 
+def keep_warm_enabled() -> bool:
+    """``prompt_caching.keep_warm`` (default True): false arms no keep-alive timer anywhere.
+
+    The rollback for a keep-alive fault is this config edit, not a redeploy of an older tree: the cache
+    clock, the tiers and the cache edge are unchanged, only the arming stops. An off word is read the way
+    the neighbouring ``cache_ttl`` reads one (``false``, ``0``, and the strings a config may quote), so a
+    quoted ``"false"`` in YAML cannot silently keep warming; a config that cannot be read keeps the default.
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        value = (load_config_readonly().get("prompt_caching", {}) or {}).get("keep_warm", True)
+    except Exception:
+        logger.debug("prompt_caching.keep_warm unreadable; keep-alives stay on", exc_info=True)
+        return True
+    if value is False or value == 0:
+        return False
+    return str(value).strip().lower() not in ("off", "false", "no", "none", "disabled")
+
+
 def start_prompt_cache_warming(agent: Any, api_kwargs: Any, response: Any) -> None:
     """Called once per successful provider response with the request that produced it, after
-    the response was folded into the prompt-cache clock."""
+    the response was folded into the prompt-cache clock. ``prompt_caching.keep_warm: false`` returns
+    here, before a warmer exists, so no timer is ever armed."""
     if not isinstance(api_kwargs, dict):
+        return
+    if not keep_warm_enabled():
         return
     try:
         get_prompt_cache_warmer(agent).start(api_kwargs, response)

@@ -19,7 +19,9 @@ Files, beside the episodes (``store.root``, 0700; every file 0600, written atomi
 
 * ``view.json`` — :class:`ViewState` (blocks, structured uids, stubs, the stub calls, the pass turn of each
   ref, first-seen turns, ``view_turn``, ``last_request_at``, ``last_pass_at``, the state note);
-* ``passes.jsonl`` — one row per pass attempt, and one ``view_off`` row per misaligned request;
+* ``passes.jsonl`` — one row per pass attempt, one ``clock_warm`` row per request the prompt-cache clock
+  refused, one ``offload_declined`` row per cold offload a structured seat declined, and one ``view_off``
+  row per misaligned request; every row carries the clock reading (``clock``) and its tier (``tier_s``);
 * ``recalls.jsonl`` — one row per ``recall`` of a ref a pass wrote;
 * ``reruns.jsonl`` — one row per tool call in a request that repeats a stubbed result's call.
 
@@ -612,6 +614,8 @@ class PassResult:
     at: float = 0.0
     idle_s: float = 0.0
     ttl_s: float = 0.0
+    clock: str | None = None
+    tier_s: float = 0.0
     candidates: int = 0
     kept: int = 0
     structured: int = 0
@@ -819,8 +823,15 @@ def rough(messages: Iterable[dict[str, Any]] | None) -> int:
         return 0
 
 
-def should_pass(state: ViewState, cache_ttl_seconds: int | None, now: float) -> bool:
-    """The trigger: the tier expired since the last request, and nothing tried since that request."""
+def should_pass(state: ViewState, cache_ttl_seconds: int | None, now: float, *, clock: str | None = None) -> bool:
+    """The trigger: the tier expired since the last request, nothing tried since, and the cache is not held warm.
+
+    ``clock`` is the host-bound ``engine.cache_state()`` reading (``"cold"``/``"warm"``/``"unknown"``), or
+    None when no callable is bound yet: a warm cache refuses the pass (K2), and a cold or unknown one keeps
+    the stamp rule exactly as it was.
+    """
+    if clock == "warm":
+        return False
     if not cache_ttl_seconds:
         return False
     if state.last_request_at is None:
@@ -830,9 +841,25 @@ def should_pass(state: ViewState, cache_ttl_seconds: int | None, now: float) -> 
     return state.last_pass_at is None or state.last_pass_at < state.last_request_at
 
 
+def clock_warm_row(state: ViewState, now: float, ttl_s: int | None, clock: str | None,
+                   tier_s: int | None) -> dict[str, Any]:
+    """The one row a request the clock refused leaves: today's rule said pass, the clock said warm."""
+    idle = max(0.0, float(now) - state.last_request_at) if state.last_request_at is not None else 0.0
+    return {"at": float(now), "status": "clock_warm", "idle_s": idle, "ttl_s": float(ttl_s or 0),
+            "clock": clock, "tier_s": float(tier_s) if tier_s is not None else float(ttl_s or 0)}
+
+
+def offload_declined_row(now: float, clock: str | None, tier_s: int | None,
+                         cold_cache: bool) -> dict[str, Any]:
+    """The row a structured seat leaves instead of upstream's cold offload (no pass ran)."""
+    return {"at": float(now), "status": "offload_declined", "clock": clock,
+            "tier_s": tier_s if tier_s is None else int(tier_s), "cold_cache": bool(cold_cache)}
+
+
 def _pass_row(result: PassResult) -> dict[str, Any]:
     return {
         "at": result.at, "idle_s": result.idle_s, "ttl_s": result.ttl_s, "status": result.status,
+        "clock": result.clock, "tier_s": result.tier_s,
         "candidates": result.candidates, "kept": result.kept, "structured": result.structured,
         "marker_only": result.marker_only, "stubbed": result.stubbed, "refs": list(result.refs),
         "rough_tokens_before": result.rough_tokens_before, "rough_tokens_after": result.rough_tokens_after,
@@ -842,7 +869,8 @@ def _pass_row(result: PassResult) -> dict[str, Any]:
 
 def run_pass(request: list[dict[str, Any]], uids: list[str | None], conversation: list[dict[str, Any]] | None,
              state: ViewState, store: EpisodeStore, judge: Callable[..., Any], now: float, *,
-             settings: Any = None, prefill_count: int = 0, ttl_s: int | None = None) -> PassResult:
+             settings: Any = None, prefill_count: int = 0, ttl_s: int | None = None,
+             clock: str | None = None, tier_s: int | None = None) -> PassResult:
     """One pass: stamp the attempt, ask the judge, apply only what it decided, record one row.
 
     ``last_pass_at`` is stamped before anything else, whatever the outcome, so a gap gets one attempt at
@@ -850,8 +878,10 @@ def run_pass(request: list[dict[str, Any]], uids: list[str | None], conversation
     block, no state note. Only decisions naming a candidate id are applied; everything else is kept.
     """
     settings = settings or _settings()
-    result = PassResult(status="ok", at=float(now))
+    result = PassResult(status="ok", at=float(now), clock=clock)
     result.ttl_s = float(ttl_s or 0)
+    # The tier the row was measured against: the clock's own tier first, today's ttl figure as the floor.
+    result.tier_s = float(tier_s) if tier_s is not None else float(ttl_s or 0)
     result.idle_s = max(0.0, float(now) - state.last_request_at) if state.last_request_at is not None else 0.0
     result.rough_tokens_before = rough(conversation)
 
@@ -1025,7 +1055,10 @@ def recall_row(state: ViewState, ref: str, status: str, now: float) -> dict[str,
             "turns_since_structured": turns_since_structured(state, ref), "status": status}
 
 
-def view_off_row(state: ViewState, reason: str, now: float) -> dict[str, Any]:
-    """The ``view_off`` row a misaligned request records."""
+def view_off_row(state: ViewState, reason: str, now: float, *, clock: str | None = None,
+                 tier_s: int | None = None, ttl_s: int | None = None) -> dict[str, Any]:
+    """The ``view_off`` row a misaligned request records (with the clock reading, as every row carries it)."""
     return {"at": float(now), "status": "view_off", "reason": reason,
-            "view_turn": int(state.view_turn)}
+            "view_turn": int(state.view_turn), "clock": clock,
+            "tier_s": float(tier_s) if tier_s is not None else float(ttl_s or 0)}
+

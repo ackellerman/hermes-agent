@@ -63,6 +63,10 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
         self.request_uids: list[str | None] | None = None
         self.prefill_count = 0
         self.cache_ttl_seconds: int | None = None
+        # The prompt-cache clock, bound by the host as zero-argument callables before its early return
+        # (``_bind_prompt_cache_state``). None until then: a row written before the binding carries nulls.
+        self.cache_state: Any = None
+        self.cache_tier_s: Any = None
         self._view_tool_ids: set[str] | None = None
         self._view_anchor_registered = False
         self._view_off_logged = False
@@ -139,11 +143,14 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
         now = view_module.now_epoch()
         state = view_module.ViewState.load(store)
         self._structured_latch = True
+        clock = self._clock_state()
+        tier_s = self._clock_tier_s()
 
         _offset, reason = view_module.alignment(request_messages, self.request_uids, self.prefill_count)
         if _offset is None:
             view_module.append_row(store, view_module.PASSES_NAME,
-                                   view_module.view_off_row(state, reason, now))
+                                   view_module.view_off_row(state, reason, now, clock=clock, tier_s=tier_s,
+                                                            ttl_s=self.cache_ttl_seconds))
             if not self._view_off_logged:
                 self._view_off_logged = True
                 logger.info("ctxpkg structured view off for this request: %s (session=%s)",
@@ -154,7 +161,7 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
         self._record_reruns(request_messages, state, store, now)
         self._register_newest_anchor(state)
         self._rough_tokens = view_module.rough(conversation_messages)
-        if view_module.should_pass(state, self.cache_ttl_seconds, now):
+        if view_module.should_pass(state, self.cache_ttl_seconds, now, clock=clock):
             self._view_recent = view_module.recent_text(
                 request_messages, self.request_uids or [], self._view_settings,
                 prefill_count=int(self.prefill_count or 0))
@@ -162,9 +169,39 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
                 request_messages, self.request_uids or [], conversation_messages, state, store,
                 self._judge(), now, settings=self._view_settings,
                 prefill_count=int(self.prefill_count or 0), ttl_s=self.cache_ttl_seconds,
+                clock=clock, tier_s=tier_s,
             )
+        elif clock == "warm" and view_module.should_pass(state, self.cache_ttl_seconds, now):
+            # Today's stamp rule said pass and the clock refused: no pass runs, and the refusal is recorded
+            # (K2: nothing rewrites a cache that is being held warm).
+            view_module.append_row(store, view_module.PASSES_NAME,
+                                   view_module.clock_warm_row(state, now, self.cache_ttl_seconds, clock, tier_s))
         view_module.stamp_request(store, state, now)
         return view_module.build_view(request_messages, self.request_uids, self.prefill_count, state)
+
+    def _clock_state(self) -> str | None:
+        """The prompt-cache clock's reading, or None when the host has bound no callable yet."""
+        read = getattr(self, "cache_state", None)
+        if not callable(read):
+            return None
+        try:
+            value = read()
+        except Exception:
+            logger.debug("ctxpkg cache_state callable failed; the row records no reading", exc_info=True)
+            return None
+        return value if isinstance(value, str) else None
+
+    def _clock_tier_s(self) -> int | None:
+        """The clock's tier in seconds, or None when it names none (or no callable is bound)."""
+        read = getattr(self, "cache_tier_s", None)
+        if not callable(read):
+            return None
+        try:
+            value = read()
+        except Exception:
+            logger.debug("ctxpkg cache_tier_s callable failed; the row records no tier", exc_info=True)
+            return None
+        return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
     def _judge(self) -> Any:
         """The pass judge: one flash call per pass, its usage read back as ``flash_in``/``flash_out``."""
@@ -225,6 +262,40 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
                                             memory_context, bypass_cooldown)
         self._rough_tokens = 0
         return result
+
+    def prune_tool_results_only(self, messages: list[dict[str, Any]], current_tokens: int | None = None, *,
+                                cold_cache: bool = False, turn_start: int | None = None
+                                ) -> tuple[list[dict[str, Any]], int]:
+        """Upstream's cold offload is declined while the view is ``structured``: history is never rewritten.
+
+        The signature is the base one (``agent/context_compressor_prune.py``) verbatim, so upstream's callers
+        keep passing both keywords; ``turn_preflight`` even checks for them. A structured seat returns the
+        caller's own list with a count of 0, writes nothing to ``state.db`` or ``cache/pruned/``, and leaves
+        one ``passes.jsonl`` row (``offload_declined``) saying what it refused and the clock reading it had —
+        nulls when the host has not bound the callables yet. Any other view runs the inherited prune.
+        """
+        if self._view_is_structured():
+            self._record_offload_declined(cold_cache)
+            return messages, 0
+        return super().prune_tool_results_only(messages, current_tokens, cold_cache=cold_cache,
+                                               turn_start=turn_start)
+
+    def _view_is_structured(self) -> bool:
+        """Whether this seat's configured view is the structured one (the setting, not this request's luck)."""
+        return bool(self._view_settings is not None and self._view_settings.view == VIEW_STRUCTURED)
+
+    def _record_offload_declined(self, cold_cache: bool) -> None:
+        """One ``offload_declined`` row for a refused cold offload (best effort: a store failure logs)."""
+        from . import view as view_module
+
+        try:
+            store = self.store
+            view_module.append_row(
+                store, view_module.PASSES_NAME,
+                view_module.offload_declined_row(view_module.now_epoch(), self._clock_state(),
+                                                 self._clock_tier_s(), cold_cache))
+        except Exception:
+            logger.debug("ctxpkg offload-declined row failed", exc_info=True)
 
     def on_session_start(self, session_id: str, **kwargs: Any) -> None:
         super().on_session_start(session_id, **kwargs)
