@@ -66,6 +66,9 @@ DEFAULT_SUMMARY_MAX_CHARS = 300
 # ``view.py``. ``ctxpkg.structure.*`` bounds what a pass may move and what its judge may write.
 VIEW_OFF = "off"
 VIEW_STRUCTURED = "structured"
+# ``ctxpkg.debug``: a structured pass's row also carries what the never-candidate rules kept out — counts
+# only, never text, an id or a ref. False keeps every row byte-for-byte the row the view wrote before it.
+DEFAULT_DEBUG = False
 DEFAULT_KEEP_TURNS = 8
 DEFAULT_OLD_AFTER_MINUTES = 120
 DEFAULT_MIN_STUB_CHARS = 2_000
@@ -96,6 +99,7 @@ class CtxpkgSettings:
     max_episode_chars: int = DEFAULT_MAX_EPISODE_CHARS
     summary_max_chars: int = DEFAULT_SUMMARY_MAX_CHARS
     view: str = VIEW_OFF
+    debug: bool = DEFAULT_DEBUG
     structure: StructureSettings = StructureSettings()
 
 
@@ -120,6 +124,15 @@ def _read_view(raw: Any) -> tuple[str, bool]:
     if text in (VIEW_OFF, VIEW_STRUCTURED):
         return text, False
     return VIEW_OFF, True
+
+
+def _read_debug(raw: Any) -> tuple[bool, bool]:
+    """``(debug, invalid)``: only a bool is understood; anything else reads as false."""
+    if raw is None:
+        return DEFAULT_DEBUG, False
+    if isinstance(raw, bool):
+        return raw, False
+    return DEFAULT_DEBUG, True
 
 
 def _read_structure(raw: Any) -> tuple[StructureSettings, list[str]]:
@@ -158,17 +171,20 @@ def load_settings() -> CtxpkgSettings:
         logger.debug("ctxpkg settings unreadable; using defaults", exc_info=True)
     block = block if isinstance(block, dict) else {}
     view, view_invalid = _read_view(block.get("view"))
+    debug, debug_invalid = _read_debug(block.get("debug"))
     structure, structure_invalid = _read_structure(block.get("structure"))
-    if view_invalid or structure_invalid:
+    if view_invalid or debug_invalid or structure_invalid:
         logger.warning(
             "ctxpkg config: %s not understood; using the default. Fix the ``ctxpkg`` block in config.yaml.",
-            ", ".join((["view"] if view_invalid else []) + structure_invalid),
+            ", ".join((["view"] if view_invalid else []) + (["debug"] if debug_invalid else [])
+                      + structure_invalid),
         )
     return CtxpkgSettings(
         warm_turns=_coerce_int(block.get("warm_turns"), DEFAULT_WARM_TURNS, 0),
         max_episode_chars=_coerce_int(block.get("max_episode_chars"), DEFAULT_MAX_EPISODE_CHARS, 1),
         summary_max_chars=_coerce_int(block.get("summary_max_chars"), DEFAULT_SUMMARY_MAX_CHARS, 1),
         view=view,
+        debug=debug,
         structure=structure,
     )
 

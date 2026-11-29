@@ -454,6 +454,8 @@ def test_ctxpkg_config_defaults():
         "summary_max_chars": 300,
         # The structured view ships off, and its leaves are the ones the plan fixes.
         "view": "off",
+        # The debug counts ship off too: on, a pass row also carries what it could not take.
+        "debug": False,
         "structure": {"keep_turns": 8, "old_after_minutes": 120, "min_stub_chars": 2000,
                       "max_candidates": 40, "candidate_chars": 4000,
                       "state_note_chars": 1200, "timeout_seconds": 45},
@@ -464,7 +466,7 @@ def test_ctxpkg_config_defaults():
     docs = Path(__file__).resolve().parents[2] / "website" / "docs" / "user-guide" / "configuration.md"
     text = docs.read_text(encoding="utf-8")
     for leaf in ("ctxpkg.warm_turns", "ctxpkg.max_episode_chars", "ctxpkg.summary_max_chars",
-                 "ctxpkg.view", "ctxpkg.structure", "structure.keep_turns"):
+                 "ctxpkg.view", "ctxpkg.debug", "ctxpkg.structure", "structure.keep_turns"):
         assert leaf in text, f"{leaf} is undocumented"
     # Every new leaf is spelled out WITH its default in the sample block, so a dropped line fails
     # even when the leaf is still named in prose.

@@ -1282,6 +1282,11 @@ DEFAULT_CONFIG = {
         # moves a turn out of it only on the first request after this session's cache tier expired. Needs an
         # interactive session: children, forks, cron, one-shots and background reviews always keep off.
         "view": "off",
+        # Also record what a structured pass could not take: one count per turn it skipped, by the first
+        # rule that skipped it (head, current, uid_none, recent, structured, in_note, not_due), the eligible
+        # count, whether max_candidates ended the scan, and a rough token estimate of the request. Counts
+        # only: no text, no id, no ref. Off writes today's row byte for byte; off is the default.
+        "debug": False,
         # What a structured view's pass may move. Ignored while view is off.
         "structure": {
             # The last N finished turns (and the turn in flight) are never candidates, whatever their age.

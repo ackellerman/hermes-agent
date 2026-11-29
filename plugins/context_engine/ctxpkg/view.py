@@ -21,7 +21,9 @@ Files, beside the episodes (``store.root``, 0700; every file 0600, written atomi
   ref, first-seen turns, ``view_turn``, ``last_request_at``, ``last_pass_at``, the state note);
 * ``passes.jsonl`` — one row per pass attempt, one ``clock_warm`` row per request the prompt-cache clock
   refused, one ``offload_declined`` row per cold offload a structured seat declined, and one ``view_off``
-  row per misaligned request; every row carries the clock reading (``clock``) and its tier (``tier_s``);
+  row per misaligned request; every row carries the clock reading (``clock``) and its tier (``tier_s``),
+  and, while ``ctxpkg.debug`` is on, a pass row also carries ``excluded`` (per-rule counts of the turns it
+  could not take), ``eligible``, ``capped`` and ``tokens_est``;
 * ``recalls.jsonl`` — one row per ``recall`` of a ref a pass wrote;
 * ``reruns.jsonl`` — one row per tool call in a request that repeats a stubbed result's call.
 
@@ -64,6 +66,9 @@ RECALLS_NAME = "recalls.jsonl"
 RERUNS_NAME = "reruns.jsonl"
 MAX_MARKER_IDS = 6
 MAX_STUB_IDS = 3
+# The never-candidate rules, in the order a pass applies them: a skipped turn is counted once, by the FIRST
+# rule that kept it out. ``ctxpkg.debug`` writes these counts (and no text, id or ref) into every pass row.
+EXCLUSION_RULES = ("head", "current", "uid_none", "recent", "structured", "in_note", "not_due")
 SUPERSEDED_STUB_SUMMARY = "the same call was made again later"
 RECENT_MAX_CHARS = 12_000
 CUT_MARK = "\n…\n"
@@ -433,9 +438,33 @@ def _done_signal(text: str, has_later_turn: bool) -> str:
     return ""
 
 
+def _skip_rule(number: int, indexes: list[int], uids: list[str | None], offset: int,
+               last_user: int | None, recent_from: int) -> str | None:
+    """The FIRST never-candidate rule that keeps a turn out of the pass, or None.
+
+    The order is :data:`EXCLUSION_RULES`' own: ``head``, ``current``, ``uid_none``, ``recent`` (the rules
+    checked here), then ``structured``, ``in_note`` and ``not_due`` (checked by :func:`candidates` itself).
+    """
+    if number == 0:
+        return "head"
+    if last_user is not None and indexes[0] <= last_user <= indexes[-1]:
+        return "current"
+    if any(uids[index - offset] is None for index in indexes):
+        return "uid_none"
+    if number >= recent_from:
+        return "recent"
+    return None
+
+
+def empty_counts() -> dict[str, Any]:
+    """A fresh ``candidates(counts=...)`` out-argument: every rule at 0, plus ``eligible`` and ``capped``."""
+    return {**{rule: 0 for rule in EXCLUSION_RULES}, "eligible": 0, "capped": False}
+
+
 def candidates(request: list[dict[str, Any]], uids: list[str | None], conversation: list[dict[str, Any]] | None,
                state: ViewState, settings: Any, *, store: EpisodeStore | None = None,
-               prefill_count: int = 0, now: float | None = None) -> list[Candidate]:
+               prefill_count: int = 0, now: float | None = None,
+               counts: dict[str, Any] | None = None) -> list[Candidate]:
     """The items this pass may move, oldest first: ``done``/``old`` turns and ``superseded`` tool results.
 
     A whole turn is ``done`` when its text holds one of the step-5 signals (a step marked done or finished, a
@@ -447,7 +476,18 @@ def candidates(request: list[dict[str, Any]], uids: list[str | None], conversati
     ``user`` message onward); the last ``keep_turns`` turns; any turn holding a uid-None message; anything
     already structured; and any turn or result whose ids appear in the state note. ``conversation`` supplies
     the text of rows the request's own canonicalization dropped, so a uid's ids are read from the raw history.
+
+    ``counts`` is the optional out-argument of ``ctxpkg.debug``: with the key on it is zero-filled before
+    the scan starts -- on every return, including a request with no alignment or no turns, so a caller's
+    dict is always complete -- and then filled with one count per skipped turn by the FIRST rule that
+    skipped it, ``eligible`` (the candidates found) and ``capped`` (whether ``max_candidates`` ended the
+    scan); the counts stop where the scan stops. With the key off the caller's dict is left untouched, so
+    a caller that never passes one reads this exactly as before.
     """
+    tally = counts if counts is not None and bool(getattr(settings, "debug", False)) else None
+    if tally is not None:
+        tally.clear()
+        tally.update(empty_counts())
     offset, _reason = alignment(request, uids, prefill_count)
     if offset is None:
         return []
@@ -463,57 +503,63 @@ def candidates(request: list[dict[str, Any]], uids: list[str | None], conversati
     warm_turns = int(getattr(settings, "warm_turns", 0))
     old_after_seconds = float(max(0, int(getattr(structure, "old_after_minutes", 0))) * 60)
 
-    protected: set[int] = {0}
     last_user = None
     for index in range(len(request) - 1, offset - 1, -1):
         if request[index].get("role") == "user":
             last_user = index
             break
-    for number, indexes in enumerate(turns):
-        if last_user is not None and indexes[0] <= last_user <= indexes[-1]:
-            protected.add(number)
-        if any(uids[index - offset] is None for index in indexes):
-            protected.add(number)
-    for number in range(max(0, len(turns) - keep_turns), len(turns)):
-        protected.add(number)
+    recent_from = max(0, len(turns) - keep_turns)
 
     recent_window = "\n".join(_render_turn(request, indexes)
-                              for indexes in turns[max(0, len(turns) - keep_turns):])
+                              for indexes in turns[recent_from:])
     note = state.state_note or ""
     found: list[Candidate] = []
     for number, indexes in enumerate(turns):
-        if number in protected:
+        rule = _skip_rule(number, indexes, uids, offset, last_user, recent_from)
+        if rule is not None:
+            if tally is not None:
+                tally[rule] += 1
             continue
         turn_messages = [request[index] for index in indexes]
         turn_uids = tuple(uids[index - offset] for index in indexes)
         turn_text = _render_turn(request, indexes)
         signal = _signal_text(turn_messages)
         turn_time = _turn_time(turn_messages, state, when)
-        moved = False
-        if not any(uid and uid in state.structured for uid in turn_uids):
-            ids = extract_ids(turn_text)
-            if not any(value and value in note for value in ids):
-                reason = _done_signal(signal, number < len(turns) - 1)
-                kind = "done" if reason else ""
-                if not kind:
-                    recorded = state.seen.get(turn_uids[0]) if turn_uids[0] else None
-                    if (recorded is not None and when - float(recorded[1]) >= old_after_seconds
-                            and not any(value and value in recent_window for value in ids)):
-                        kind = "old"
-                        reason = (f"{int((when - float(recorded[1])) // 60)} minutes since the turn was "
-                                  "first seen")
-                if kind:
-                    found.append(Candidate(
-                        id=f"c{len(found) + 1}", uid=turn_uids[0] or "", kind=kind, text=turn_text,
-                        chars=len(turn_text), ids=ids, index=indexes[0], is_turn=True,
-                        turn_uids=turn_uids, turn_time=turn_time,
-                        age_minutes=max(0.0, when - turn_time) / 60, reason=reason,
-                    ))
-                    moved = True
-                    if len(found) >= max_candidates:
-                        return found
-        if moved:
-            continue  # the turn moves whole: its own results are never separate candidates
+        blocked = "structured" if any(uid and uid in state.structured for uid in turn_uids) else ""
+        ids = extract_ids(turn_text)
+        if not blocked and any(value and value in note for value in ids):
+            blocked = "in_note"
+        if blocked:
+            # The rule blocks only this turn's whole-turn move, as in step 4: count it once, then let the
+            # turn's own tool results below pass their own guards (a result the pass may still take).
+            if tally is not None:
+                tally[blocked] += 1
+        else:
+            reason = _done_signal(signal, number < len(turns) - 1)
+            kind = "done" if reason else ""
+            if not kind:
+                recorded = state.seen.get(turn_uids[0]) if turn_uids[0] else None
+                if (recorded is not None and when - float(recorded[1]) >= old_after_seconds
+                        and not any(value and value in recent_window for value in ids)):
+                    kind = "old"
+                    reason = (f"{int((when - float(recorded[1])) // 60)} minutes since the turn was "
+                              "first seen")
+            if kind:
+                found.append(Candidate(
+                    id=f"c{len(found) + 1}", uid=turn_uids[0] or "", kind=kind, text=turn_text,
+                    chars=len(turn_text), ids=ids, index=indexes[0], is_turn=True,
+                    turn_uids=turn_uids, turn_time=turn_time,
+                    age_minutes=max(0.0, when - turn_time) / 60, reason=reason,
+                ))
+                if tally is not None:
+                    tally["eligible"] += 1
+                if len(found) >= max_candidates:
+                    if tally is not None:
+                        tally["capped"] = True
+                    return found
+                continue  # the turn moves whole: its own results are never separate candidates
+            if tally is not None:
+                tally["not_due"] += 1
         for index in indexes:
             message = request[index]
             uid = uids[index - offset]
@@ -541,7 +587,11 @@ def candidates(request: list[dict[str, Any]], uids: list[str | None], conversati
                 age_minutes=max(0.0, when - turn_time) / 60,
                 reason=SUPERSEDED_STUB_SUMMARY if superseded else f"recall {ref} went cold",
             ))
+            if tally is not None:
+                tally["eligible"] += 1
             if len(found) >= max_candidates:
+                if tally is not None:
+                    tally["capped"] = True
                 return found
     return found
 
@@ -627,6 +677,13 @@ class PassResult:
     latency_s: float = 0.0
     flash_in: int = 0
     flash_out: int = 0
+    # ``ctxpkg.debug`` only: what the pass could not take (per-rule counts; no text, id or ref), the
+    # candidates it found, whether the cap ended the scan, and the request's own rough token estimate.
+    # ``excluded is None`` means the key was off, and the row keeps today's exact shape.
+    excluded: dict[str, int] | None = None
+    eligible: int = 0
+    capped: bool = False
+    tokens_est: int = 0
 
 
 # ── the flash judge ────────────────────────────────────────────────────────
@@ -857,7 +914,7 @@ def offload_declined_row(now: float, clock: str | None, tier_s: int | None,
 
 
 def _pass_row(result: PassResult) -> dict[str, Any]:
-    return {
+    row = {
         "at": result.at, "idle_s": result.idle_s, "ttl_s": result.ttl_s, "status": result.status,
         "clock": result.clock, "tier_s": result.tier_s,
         "candidates": result.candidates, "kept": result.kept, "structured": result.structured,
@@ -865,6 +922,13 @@ def _pass_row(result: PassResult) -> dict[str, Any]:
         "rough_tokens_before": result.rough_tokens_before, "rough_tokens_after": result.rough_tokens_after,
         "latency_s": result.latency_s, "flash_in": result.flash_in, "flash_out": result.flash_out,
     }
+    if result.excluded is not None:
+        # ``ctxpkg.debug`` on: aggregates only, every rule present. Off, the row above is today's byte for byte.
+        row["excluded"] = {rule: int(result.excluded.get(rule, 0)) for rule in EXCLUSION_RULES}
+        row["eligible"] = int(result.eligible)
+        row["capped"] = bool(result.capped)
+        row["tokens_est"] = int(result.tokens_est)
+    return row
 
 
 def run_pass(request: list[dict[str, Any]], uids: list[str | None], conversation: list[dict[str, Any]] | None,
@@ -878,6 +942,7 @@ def run_pass(request: list[dict[str, Any]], uids: list[str | None], conversation
     block, no state note. Only decisions naming a candidate id are applied; everything else is kept.
     """
     settings = settings or _settings()
+    debug = bool(getattr(settings, "debug", False))
     result = PassResult(status="ok", at=float(now), clock=clock)
     result.ttl_s = float(ttl_s or 0)
     # The tier the row was measured against: the clock's own tier first, today's ttl figure as the floor.
@@ -888,8 +953,14 @@ def run_pass(request: list[dict[str, Any]], uids: list[str | None], conversation
     state.last_pass_at = float(now)
     save_state(store, state)
 
+    counts: dict[str, Any] | None = empty_counts() if debug else None
     found = candidates(request, uids, conversation, state, settings, store=store,
-                       prefill_count=prefill_count, now=now)
+                       prefill_count=prefill_count, now=now, counts=counts)
+    if counts is not None:
+        result.excluded = {rule: int(counts.get(rule, 0)) for rule in EXCLUSION_RULES}
+        result.eligible = int(counts.get("eligible", 0))
+        result.capped = bool(counts.get("capped", False))
+        result.tokens_est = rough(request)
     result.candidates = len(found)
     result.kept = len(found)
     if not found:
