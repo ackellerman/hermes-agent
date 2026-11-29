@@ -73,6 +73,24 @@ def _mutate(store, session_key, **fields):
     _threaded(store._save)
 
 
+def _started_turns(runner):
+    """The running turns' start stamps, keyed by session.
+
+    The same shape the removed ``_running_agents_ts`` dict view produced (its presence
+    test was ``bool(started_ts)``, so a session with 0.0 reads as absent). It reads the
+    canonical ``SessionState.turn.started_ts`` from the ``_sessions`` map itself (the one
+    ``_peek_session_state`` reads) and creates no state for any key: a lazily created
+    state carries 0.0 and so can neither appear here nor hide a start, since the gateway
+    stamps a real ``time.time()`` when it opens a turn (``run_inbound`` claims the slot
+    before any await).
+    """
+    return {
+        session_key: state.turn.started_ts
+        for session_key, state in runner._sessions_map().items()
+        if state.turn.started_ts
+    }
+
+
 def _verb(runner):
     from gateway.fleet_pause import fleet_pause_verb
 
@@ -178,7 +196,7 @@ def test_mark_sets_the_fleet_pause_fields_and_starts_no_turn(tmp_path):
     runner.session_store = store
     adapter.handle_message = AsyncMock()
     running_before = dict(runner._running_agents)
-    running_ts_before = dict(runner._running_agents_ts)
+    started_before = _started_turns(runner)
 
     answer = _threaded(
         fleet_pause_verb(runner),
@@ -215,7 +233,7 @@ def test_mark_sets_the_fleet_pause_fields_and_starts_no_turn(tmp_path):
 
     adapter.handle_message.assert_not_called()
     assert dict(runner._running_agents) == running_before
-    assert dict(runner._running_agents_ts) == running_ts_before
+    assert _started_turns(runner) == started_before
 
     # Second leg: a store that was never read before (lazy load) still marks, and a
     # third, fresh store over the same dir lists the entry.
