@@ -202,6 +202,61 @@ class MicroCompactionMixin:
         self._micro_compact_consecutive_failures = 0
         self._micro_compact_last_failure_cursor = -1
 
+    def _micro_compact_due_now(self) -> bool:
+        """Advance the cadence clock by one turn and say whether a pass is due this turn.
+
+        ``_micro_compact`` applies the same gate itself. The post-turn caller asks first so a
+        turn whose interval has not come is not recorded as deferred; a deferred pass leaves
+        the counter at or past the interval, so every turn while it waits still reads as due.
+        """
+        every_n = max(1, int(getattr(self, "_micro_compact_every_n_turns", 1) or 1))
+        if every_n <= 1:
+            return True
+        self._micro_compact_turns_since_pass = int(
+            getattr(self, "_micro_compact_turns_since_pass", 0) or 0
+        ) + 1
+        return self._micro_compact_turns_since_pass >= every_n
+
+    def _defer_micro_compact(self, turn: Any) -> None:
+        """Record a due pass as deferred, anchored to this turn's user-turn count.
+
+        A second deferral does not move the anchor: the release deadline is one cadence
+        interval after the pass first fell due, not after the newest warm reply.
+        """
+        if getattr(self, "_micro_compact_due_turn", None) is not None:
+            return
+        try:
+            self._micro_compact_due_turn = int(turn or 0)
+        except (TypeError, ValueError):
+            self._micro_compact_due_turn = 0
+
+    def _micro_compact_deferred(self) -> bool:
+        """True while a warm turn has left a micro-compaction due for a later turn start."""
+        return getattr(self, "_micro_compact_due_turn", None) is not None
+
+    def _release_micro_compact(self, turn: Any, clock_state: str) -> bool:
+        """True when a deferred pass must run at this turn start; it stays due otherwise.
+
+        A ``cold`` clock releases it at once. A ``warm`` or ``unknown`` clock releases it only
+        once one more ``compression.micro_compact`` turn interval has passed since it fell due,
+        so an active chat still compacts at least every two intervals.
+        """
+        due_turn = getattr(self, "_micro_compact_due_turn", None)
+        if due_turn is None:
+            return False
+        if clock_state == "cold":
+            self._micro_compact_due_turn = None
+            return True
+        every_n = max(1, int(getattr(self, "_micro_compact_every_n_turns", 1) or 1))
+        try:
+            elapsed = int(turn or 0) - int(due_turn)
+        except (TypeError, ValueError):
+            elapsed = 0
+        if elapsed >= every_n:
+            self._micro_compact_due_turn = None
+            return True
+        return False
+
     def _micro_compact(
         self, messages: list[dict[str, Any]], *, turn_session_id: Optional[str] = None,
     ) -> list[dict[str, Any]]:

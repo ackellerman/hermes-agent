@@ -55,6 +55,51 @@ class PreflightGateVerdict:
     result: Optional[dict[str, Any]] = None
 
 
+def _release_deferred_micro_compaction(
+    agent: Any, v: PreflightGateVerdict, compressor: Any, effective_task_id: Any,
+) -> None:
+    """Run a micro-compaction a warm human-paced turn deferred, when this turn start releases it.
+
+    The clock is consulted only while a pass is actually waiting. A cold cache releases it at
+    once; otherwise it runs once one more ``compression.micro_compact`` turn interval has passed
+    since it fell due, so the chat still compacts at least every two intervals. Until then the
+    pass stays due across turn starts without touching the transcript.
+    """
+    if getattr(compressor, "_micro_compact_enabled", False) is not True:
+        return
+    if not callable(getattr(compressor, "_micro_compact", None)):
+        return
+    if getattr(agent, "compression_checkpoint_required", False) is True:
+        return
+    if getattr(agent, "_persist_disabled", False):
+        return
+    deferred = getattr(compressor, "_micro_compact_deferred", None)
+    release = getattr(compressor, "_release_micro_compact", None)
+    if not callable(deferred) or not callable(release) or not deferred():
+        return
+    try:
+        from agent.prompt_cache_state import cache_state
+
+        clock_state = cache_state(agent)
+    except Exception as _clock_err:  # an unreadable clock is "unknown", never "cold"
+        clock_state = "unknown"
+        logger.debug("Micro-compaction: cache state unreadable at turn start: %s", _clock_err)
+    if not release(getattr(agent, "_user_turn_count", 0), clock_state):
+        return
+    from agent.turn_finalizer import _run_micro_compact_pass
+
+    try:
+        if _run_micro_compact_pass(
+            agent, compressor, v.messages, effective_task_id,
+            turn_session_id=(
+                getattr(agent, "_inflight_turn_session_id", None) or getattr(agent, "session_id", None)
+            ),
+        ):
+            logger.info("Micro-compaction: deferred pass ran at turn start (clock=%s)", clock_state)
+    except Exception as _mc_err:
+        logger.info("Micro-compaction failed: %s", _mc_err)
+
+
 def run_preflight_compression(
     agent: Any, v: PreflightGateVerdict, *, compressor: Any, request_pressure_tokens: int,
     provider_overflow_preflight: bool, defer_preflight: Any, moa_prepared_request: Any,
@@ -82,6 +127,11 @@ def run_preflight_compression(
             agent, v.messages, v.conversation_history, v.api_call_count, request_pressure_tokens,
             max_compression_attempts,
         )
+
+    # A warm human-paced turn defers its micro-compaction to the next turn start. This is that
+    # turn start: release it when the clock is cold or it has waited one more interval. Before
+    # the threshold check, so a deferred pass lands before any threshold compaction is weighed.
+    _release_deferred_micro_compaction(agent, v, compressor, effective_task_id)
 
     _eligible = (
         agent.compression_enabled

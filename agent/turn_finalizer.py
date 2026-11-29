@@ -301,6 +301,58 @@ def _store_rewrite_on_tail(agent, messages, raw, final) -> None:
     tail["content"] = final
 
 
+def _micro_compact_defers(agent, logger) -> bool:
+    """True when this turn's micro-compaction must wait for a cold turn start.
+
+    A pass rewrites the cached prefix; in a human-paced session whose keep-alives hold that
+    cache warm, the rewrite is one the next replay no longer matches (K2). A machine-paced
+    session, an unreadable clock and ``prompt_caching.keep_warm: false`` keep today's
+    behaviour: the pass splices after the turn.
+    """
+    try:
+        from agent.prompt_cache_lifecycle.edge import human_paced
+        from agent.prompt_cache_lifecycle.warmer import keep_warm_enabled
+
+        if not keep_warm_enabled() or not human_paced(agent):
+            return False
+        from agent.prompt_cache_state import cache_state
+
+        return cache_state(agent) == "warm"
+    except Exception as _clock_err:
+        logger.warning(
+            "Micro-compaction: prompt-cache state unreadable (%s); keep-warm deferral not applied, "
+            "today's post-turn pass stands",
+            _clock_err,
+        )
+        return False
+
+
+def _run_micro_compact_pass(
+    agent, compressor, messages, task_id, *, turn_session_id=None,
+) -> bool:
+    """Run one micro-compaction pass in place; True when it shortened the transcript."""
+    _before = len(messages)
+    # A rotating compaction earlier in this turn may have moved the agent to a child session:
+    # turn_session_id names the session the turn started in, for the pass's Relay mark.
+    _compacted = compressor._micro_compact(messages, turn_session_id=turn_session_id)
+    # Defrag rewrites the newest MICRO marker in place and pops _db_persisted;
+    # the compressor flags us to invalidate the flush-scan cursor, else the
+    # rewritten row is identity-skipped (stale).
+    if getattr(compressor, "_flush_scan_cursor_invalidated", False):
+        compressor._flush_scan_cursor_invalidated = False
+        agent._db_flush_scan_prefix = None
+    if isinstance(_compacted, list) and _compacted:
+        _spliced = _compacted is not messages  # no-op and defrag passes return the input
+        messages[:] = _compacted
+        if _spliced:
+            # The splice summarized tool results away: a repeat read must serve them
+            # again, not an "unchanged" stub pointing at a body that is gone (#32106).
+            from agent.conversation_compression import _reset_read_dedup_caches
+
+            _reset_read_dedup_caches(task_id, session_id=getattr(agent, "session_id", "") or "")
+    return _before != len(messages)
+
+
 def _micro_compact_after_turn(agent, messages, final_response, logger, task_id) -> None:
     """Post-turn micro-compaction: absorb the oldest uncompacted exchange into the
     rolling summary before persist, amortizing compression across turns."""
@@ -313,33 +365,35 @@ def _micro_compact_after_turn(agent, messages, final_response, logger, task_id) 
         # call on a throwaway transcript and could compact the CANONICAL session rows.
         if (
             _compressor
-            and getattr(_compressor, '_micro_compact_enabled', False) is True
-            and callable(getattr(_compressor, '_micro_compact', None))
+            and getattr(_compressor, "_micro_compact_enabled", False) is True
+            and callable(getattr(_compressor, "_micro_compact", None))
             and final_response
             and getattr(agent, "compression_checkpoint_required", False) is not True
             and not getattr(agent, "_persist_disabled", False)
         ):
+            # Cadence first: a turn short of the interval has no pass to defer. A due pass
+            # leaves the counter at the interval while it waits, so it keeps reading as due.
+            _due_now = getattr(_compressor, "_micro_compact_due_now", None)
+            if callable(_due_now) and not _due_now():
+                return
+            if _micro_compact_defers(agent, logger):
+                # Warm human-paced session: do not splice. Record the pass as due against this
+                # turn's count; a turn start runs it when the clock is cold, or once one more
+                # interval has passed whatever the clock.
+                _defer = getattr(_compressor, "_defer_micro_compact", None)
+                if callable(_defer):
+                    _defer(getattr(agent, "_user_turn_count", 0))
+                logger.info(
+                    "Micro-compaction deferred: prompt cache is warm; a turn start runs it "
+                    "cold or after one more interval of %s turns",
+                    getattr(_compressor, "_micro_compact_every_n_turns", 1),
+                )
+                return
             _before = len(messages)
-            # A rotating compaction earlier in this turn may have moved the agent to a child session.
-            _compacted = _compressor._micro_compact(
-                messages, turn_session_id=getattr(agent, "_inflight_turn_session_id", None),
-            )
-            # Defrag rewrites the newest MICRO marker in place and pops _db_persisted;
-            # the compressor flags us to invalidate the flush-scan cursor, else the
-            # rewritten row is identity-skipped (stale).
-            if getattr(_compressor, "_flush_scan_cursor_invalidated", False):
-                _compressor._flush_scan_cursor_invalidated = False
-                agent._db_flush_scan_prefix = None
-            if isinstance(_compacted, list) and _compacted:
-                _spliced = _compacted is not messages  # no-op and defrag passes return the input
-                messages[:] = _compacted
-                if _spliced:
-                    # The splice summarized tool results away: a repeat read must serve them
-                    # again, not an "unchanged" stub pointing at a body that is gone (#32106).
-                    from agent.conversation_compression import _reset_read_dedup_caches
-
-                    _reset_read_dedup_caches(task_id, session_id=agent.session_id or "")
-            if _before != len(messages):
+            if _run_micro_compact_pass(
+                agent, _compressor, messages, task_id,
+                turn_session_id=getattr(agent, "_inflight_turn_session_id", None),
+            ):
                 logger.info("Micro-compaction: %d -> %d messages", _before, len(messages))
     except Exception as _mc_err:
         logger.info("Micro-compaction failed: %s", _mc_err)

@@ -2056,6 +2056,9 @@ class ContextCompressor(
         self._micro_compact_rolling_summary = ""
         self._micro_compact_consecutive_failures = 0
         self._micro_compact_last_failure_cursor = -1
+        # Set when a warm human-paced turn leaves a due pass for a later turn start; holds that
+        # turn's user-turn count, None when nothing is deferred.
+        self._micro_compact_due_turn: Optional[int] = None
 
     def _emit_init_summary_once(self) -> None:
         """Emit the init log line once, on first context-length resolution (keeps __init__ non-blocking)."""
