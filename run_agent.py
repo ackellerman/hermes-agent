@@ -1408,6 +1408,7 @@ class AIAgent(
             action=function_args.get("action"),
             subagent_id=function_args.get("subagent_id"), child_id=function_args.get("child_id"),
             message=function_args.get("message"), parent_agent=self,
+            cold_ok=function_args.get("cold_ok"),  # the second continue past a cold cache (tools/delegate_tool.py)
             origin="model",  # the model's own call: its children may be kept (tools/delegate_children.py)
         )
 

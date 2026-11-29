@@ -1,9 +1,11 @@
 """The resume window for kept children (``delegation.resume_window_seconds``).
 
-``delegate_task(action='continue')`` may resume a kept child only while that child's prompt cache can still be
-warm: an idle child past its profile's window is refused, its claim handed back, and the caller told to spawn a
-fresh child with a package. ``action='list'`` shows each kept child's ``idle_seconds``, its last run's
-``last_run_seconds`` and whether it is ``warm``.
+``delegate_task(action='continue')`` may resume a kept child while that child's prompt cache is warm: a child whose
+cache is cold — its saved clock event (``sessions.prompt_cache_clock``) says it has sat past its window — is
+refused, its claim handed back, and the caller told the idle age, the window and what the rewrite costs, with
+``cold_ok=true`` as the way to proceed. The window is the child's prompt-cache tier (270 s on ``5m``, 3540 s on
+``1h``) unless the profile's config names one. ``action='list'`` shows each kept child's ``idle_seconds``, its last
+run's ``last_run_seconds``, whether it is ``warm`` and its ``cache`` state.
 
 The clock is injected in the module under test and set FAR from every stored timestamp, so a guard that reads the
 wrong time (the kept row's ``idle_since``, the record's ``created_at``, or the wall clock instead of the injected
@@ -29,7 +31,6 @@ from tools import delegate_children as dc
 from tools import delegate_tool_continue as dtc
 from tools import delegate_tool_resumable as resumable
 from tools.delegate_tool_config import _resume_window_seconds
-from tools.delegate_tool_continue import _window_refusal
 
 FAR = 2_000_000_000.0  # 2033: far from every real timestamp these tests write
 _DEAD_PID = 2 ** 22 + 7
@@ -149,16 +150,38 @@ def _drop_session(parent, session_id):
     conn.close()
 
 
+def _event_obj(sent_at, *, tier="5m", read=150_000, write=50_000, model="claude-sonnet-5"):
+    """A clock event object: the tier (window), the send time (the cache's life) and the tokens a resume re-writes.
+    ``sent_at=None`` is the shape of an event with no usable send time."""
+    from agent.prompt_cache_clock import CacheEvent
+    route = ("anthropic", "", model)
+    return CacheEvent(
+        route=route, destination=route, route_class="anthropic_spec", requested_ttl=tier, sent_at=sent_at,
+        read_tokens=read, write_tokens=write, tier=tier, confidence="proven", reason="fixture")
+
+
+def _event(sent_at, **kwargs):
+    """The saved form of :func:`_event_obj`: the JSON text ``sessions.prompt_cache_clock`` holds."""
+    from agent.prompt_cache_clock import event_to_json
+    return event_to_json(_event_obj(sent_at, **kwargs))
+
+
+def _save_clock(parent, session_id, raw):
+    """Save *raw* as the child session's prompt-cache clock."""
+    _set_session(parent, session_id, prompt_cache_clock=raw)
+
+
 # ── the window, both edges ──────────────────────────────────────────────────
 
 def test_continue_within_window_runs(monkeypatch, tmp_path):
-    """269 s idle, one second inside the built-in 270 s window, runs: the durable record's ``stopped_at`` decides,
-    not the kept row's ``idle_since`` (hours off at this clock) and not the session's ``ended_at``."""
+    """269 s since the child's last request, one second inside its 5m window (270 s), runs: the event's
+    ``sent_at`` decides, not the kept row's ``idle_since`` (hours off at this clock) and not the session's
+    ``ended_at``."""
     clock = _Clock()
     model, parent, sid = _spawned(tmp_path)
     session = model.turns[0]["session_id"]
     _use_clock(monkeypatch, dtc, clock)
-    _set_record(parent, sid, stopped_at=clock.now - 269)
+    _save_clock(parent, session, _event(clock.now - 269))
     _set_session(parent, session, ended_at=clock.now - 100_000)  # a wrong source would refuse
     with patch("run_agent.AIAgent", side_effect=model):
         cont = _continue(parent, sid, "now add tests")
@@ -168,17 +191,17 @@ def test_continue_within_window_runs(monkeypatch, tmp_path):
 
 
 def test_continue_past_default_window_refused(monkeypatch, tmp_path):
-    """271 s idle, one second past the built-in 270 s window, is refused before anything is built; the session's
-    recent ``ended_at`` must not rescue it."""
+    """271 s since the child's last request, one second past its 5m window, is refused before anything is built;
+    the session's recent ``ended_at`` must not rescue it."""
     clock = _Clock()
     model, parent, sid = _spawned(tmp_path)
     session = model.turns[0]["session_id"]
     _use_clock(monkeypatch, dtc, clock)
-    _set_record(parent, sid, stopped_at=clock.now - 271)
+    _save_clock(parent, session, _event(clock.now - 271))
     _set_session(parent, session, ended_at=clock.now - 10)  # a fallback source would say warm
     with patch("run_agent.AIAgent", side_effect=model):
         cont = _continue(parent, sid, "now add tests")
-    assert "resume window" in cont.get("error", ""), cont
+    assert "cold_ok=true" in cont.get("error", ""), cont
     assert len(model.builds) == 1 and len(model.turns) == 1  # nothing built, nothing started
 
 
@@ -188,10 +211,10 @@ def test_refusal_releases_claim_for_fresh_claim(monkeypatch, tmp_path):
     clock = _Clock()
     model, parent, sid = _spawned(tmp_path)
     _use_clock(monkeypatch, dtc, clock)
-    _set_record(parent, sid, stopped_at=clock.now - 271)
+    _save_clock(parent, model.turns[0]["session_id"], _event(clock.now - 271))
     with patch("run_agent.AIAgent", side_effect=model):
         cont = _continue(parent, sid, "now add tests")
-    assert "resume window" in cont.get("error", ""), cont
+    assert "cold_ok=true" in cont.get("error", ""), cont
     assert _durable(parent, sid)["state"] == "completed"  # not left `claimed`
     from tools.delegate_tool_registry import _recent_subagents
     assert _recent_subagents[sid].get("resume")  # the in-process spec was handed back too
@@ -238,8 +261,9 @@ def roles(tmp_path, monkeypatch):
 @pytest.mark.live_system_guard_bypass  # the fixture rewrites HOME to tmp_path/os-home, which is the
 # root the state-db guard reads as the platform's: it cannot tell this temp account home from a live one
 def test_reviewer_profile_window_from_config(monkeypatch, tmp_path, roles):
-    """1000 s idle runs for a child that ran as ``reviewer`` (3540 s) and is refused for one that ran as
-    ``implementer``, which has no entry and so takes ``default`` (270 s)."""
+    """1000 s since its last request runs for a child that ran as ``reviewer`` (its config entry, 3540 s, beats the
+    5m tier) and is refused for one that ran as ``implementer``, which has no entry and so takes ``default``
+    (270 s)."""
     clock = _Clock()
     review = _KeptModel()
     parent = _kept_parent(tmp_path / "review-db")
@@ -248,7 +272,7 @@ def test_reviewer_profile_window_from_config(monkeypatch, tmp_path, roles):
     sid = out["subagent_ids"][0]
     _idle(parent)
     _use_clock(monkeypatch, dtc, clock)
-    _set_record(parent, sid, stopped_at=clock.now - 1000)
+    _save_clock(parent, review.turns[0]["session_id"], _event(clock.now - 1000))
     with patch("run_agent.AIAgent", side_effect=review):
         cont = _continue(parent, sid, "and the delta")
         assert cont.get("status") == "dispatched", cont
@@ -261,10 +285,10 @@ def test_reviewer_profile_window_from_config(monkeypatch, tmp_path, roles):
         out2, _done2 = _spawn_kept(other, "build it", profile="implementer")
     sid2 = out2["subagent_ids"][0]
     _idle(other)
-    _set_record(other, sid2, stopped_at=clock.now - 1000)
+    _save_clock(other, impl.turns[0]["session_id"], _event(clock.now - 1000))
     with patch("run_agent.AIAgent", side_effect=impl):
         refused = _continue(other, sid2, "again")
-    assert "has been idle 16 min, past its 4 min resume window" in refused.get("error", ""), refused
+    assert "was idle 16 min, past its 4 min window" in refused.get("error", ""), refused
     assert len(impl.builds) == 1 and len(impl.turns) == 1
 
 
@@ -294,33 +318,40 @@ def test_zero_window_disables_guard(monkeypatch, tmp_path):
 # ── the idle signal, and its absence ────────────────────────────────────────
 
 def test_missing_idle_signal_refused(monkeypatch, tmp_path):
-    """Neither source readable — the child's session has no ``ended_at``, or has no row at all — is refused (fail
-    closed), nothing built, and the claim handed back."""
+    """A clock event that says a cache exists but carries no usable send time, with no other age readable — the
+    child's session has no ``ended_at``, or the child has no durable record at all — is refused (fail closed),
+    nothing built, and the claim handed back."""
     clock = _Clock()
-    for variant in ("ended_at-null", "no-session-row"):
+    for variant in ("ended_at-null", "no-durable-record"):
         model, parent, sid = _spawned(tmp_path / variant)
         _use_clock(monkeypatch, dtc, clock)
-        _set_record(parent, sid, drop=("stopped_at",))
         session = model.turns[0]["session_id"]
-        if variant == "ended_at-null":
-            _set_session(parent, session, ended_at=None)
-        else:
-            _drop_session(parent, session)
+        _set_record(parent, sid, drop=("stopped_at",))
+        _set_session(parent, session, ended_at=None, prompt_cache_clock=_event(None))
+        if variant == "no-durable-record":
+            _drop_record(parent, sid)
         with patch("run_agent.AIAgent", side_effect=model):
             cont = _continue(parent, sid, "again")
         assert "window cannot be checked" in cont.get("error", ""), (variant, cont)
         assert "Spawn a fresh task instead, with a package of what it needs." in cont["error"]
         assert len(model.builds) == 1 and len(model.turns) == 1, variant
-        assert _durable(parent, sid)["state"] == "completed", variant
+        from tools.delegate_tool_registry import _recent_subagents
+        assert _recent_subagents[sid].get("resume"), variant  # the claim is handed back either way
+        durable = _durable(parent, sid)
+        if variant == "no-durable-record":
+            assert durable is None, variant
+        else:
+            assert durable is not None and durable["state"] == "completed", variant
 
 
 def test_ended_at_fallback_used(monkeypatch, tmp_path):
     """A record whose owner died after boot recovery carries no ``stopped_at`` (recovery must not stamp one, or a
-    long-dead child reads as just stopped): the idle age comes from the session's ``ended_at``, which is inside
-    the window here, so the continue runs."""
+    long-dead child reads as just stopped) and the saved clock event has no usable send time either: the idle age
+    comes from the session's ``ended_at``, which is inside the window here, so the continue runs."""
     clock = _Clock()
     model, parent, sid = _spawned(tmp_path)
-    _set_session(parent, model.turns[0]["session_id"], ended_at=clock.now - 100)
+    _set_session(parent, model.turns[0]["session_id"], ended_at=clock.now - 100,
+                 prompt_cache_clock=_event(None))
     _set_row(parent, sid, state="running", owner_pid=_DEAD_PID, owner_started_at=None)
     record, err = resumable.claim(parent, sid)  # the claim reclaims the dead owner's row
     assert err is None and record["state"] == "resumable", (record, err)
@@ -336,13 +367,13 @@ def test_ended_at_fallback_used(monkeypatch, tmp_path):
 
 
 def test_in_process_spec_uses_spec_session(monkeypatch, tmp_path):
-    """``_claim`` returns no durable record: the idle age comes from the ``ended_at`` of the session the spec
+    """``_claim`` returns no durable record: the idle age comes from the saved clock event of the session the spec
     names. Inside the window it runs; far past it, it is refused rather than skipped."""
     clock = _Clock()
     model, parent, sid = _spawned(tmp_path)
     session = model.turns[0]["session_id"]
     _drop_record(parent, sid)  # no durable record: (spec, None, None)
-    _set_session(parent, session, ended_at=clock.now - 100)
+    _save_clock(parent, session, _event(clock.now - 100))
     _use_clock(monkeypatch, dtc, clock)
     with patch("run_agent.AIAgent", side_effect=model):
         cont = _continue(parent, sid, "go on")
@@ -357,10 +388,10 @@ def test_in_process_spec_uses_spec_session(monkeypatch, tmp_path):
     sid2 = out2["subagent_ids"][0]
     _idle(parent2)
     _drop_record(parent2, sid2)
-    _set_session(parent2, other.turns[0]["session_id"], ended_at=clock.now - 100_000)
+    _save_clock(parent2, other.turns[0]["session_id"], _event(clock.now - 100_000))
     with patch("run_agent.AIAgent", side_effect=other):
         refused = _continue(parent2, sid2, "much later")
-    assert "resume window" in refused.get("error", ""), refused
+    assert "cold_ok=true" in refused.get("error", ""), refused
     assert len(other.builds) == 1 and len(other.turns) == 1
 
 
@@ -431,24 +462,35 @@ def test_invalid_config_warns_and_uses_default(caplog, monkeypatch):
 
 
 def test_refusal_text_exact(monkeypatch, tmp_path):
-    """The refusal is the plan's sentence, integers rounded down, ``unknown`` for an unresolved profile; the wired
-    refusal carries exactly it."""
-    assert _window_refusal("sa-x1", "implementer", 1000, 270) == (
-        "Subagent 'sa-x1' (profile implementer) has been idle 16 min, past its 4 min resume window: its prompt "
-        "cache is cold. Spawn a fresh task instead, with a package of what it needs.")
-    assert _window_refusal("sa-x1", None, 4000, 3540) == (
-        "Subagent 'sa-x1' (profile unknown) has been idle 66 min, past its 59 min resume window: its prompt "
-        "cache is cold. Spawn a fresh task instead, with a package of what it needs.")
-    assert _window_refusal("sa-x1", "reviewer", 3540, 3540) is None   # the window itself still runs
-    assert _window_refusal("sa-x1", "reviewer", 3541, 3540)          # one second past it does not
+    """The refusal is the plan's sentence, integers rounded down, ``unknown`` for an unresolved profile, the
+    parenthetical carrying the priced cost; the wired refusal carries exactly it, and the window's own second
+    still runs where one second past it does not."""
+    from decimal import Decimal
+
+    from tools.delegate_resume_cache import COLD, WARM, CacheAssessment, assess, refusal_line
+    assert refusal_line("sa-x1", "implementer", CacheAssessment(
+        COLD, idle_seconds=1000, window_seconds=270, tier="5m", tokens=200_000, cost_usd=Decimal("0.50"))) == (
+        "Subagent 'sa-x1' (profile implementer) was idle 16 min, past its 4 min window: its prompt cache is cold; "
+        "continuing re-writes about 200000 tokens (~$0.50). Call continue again with cold_ok=true to proceed.")
+    assert refusal_line("sa-x1", None, CacheAssessment(
+        COLD, idle_seconds=4000, window_seconds=3540, tier="1h", tokens=250_000)) == (
+        "Subagent 'sa-x1' (profile unknown) was idle 66 min, past its 59 min window: its prompt cache is cold; "
+        "continuing re-writes about 250000 tokens (cost unknown). Call continue again with cold_ok=true to proceed.")
 
     clock = _Clock()
-    model, parent, sid = _spawned(tmp_path)
     _use_clock(monkeypatch, dtc, clock)
-    _set_record(parent, sid, stopped_at=clock.now - 1000)
+    event = _event_obj(clock.now - 270)
+    assert assess(event, profile=None, now=clock.now).state == WARM   # the window itself still runs
+    assert assess(event, profile=None, now=clock.now + 1).state == COLD  # one second past it does not
+
+    model, parent, sid = _spawned(tmp_path)
+    _save_clock(parent, model.turns[0]["session_id"], _event(clock.now - 1000))
     with patch("run_agent.AIAgent", side_effect=model):
         cont = _continue(parent, sid, "again")
-    assert cont["error"] == _window_refusal(sid, "default", 1000, 270), cont
+    assert cont["error"] == (
+        f"Subagent '{sid}' (profile default) was idle 16 min, past its 4 min window: its prompt cache is cold; "
+        "continuing re-writes about 200000 tokens (~$0.50). Call continue again with cold_ok=true to proceed."
+    ), cont
 
 
 # ── the run's own length ────────────────────────────────────────────────────
@@ -506,7 +548,8 @@ def test_list_entry_shows_idle_and_warm(monkeypatch, tmp_path):
     assert (edge["idle_seconds"], edge["warm"]) == (270, False)
     inside = dc.list_entry(row, resume={"stopped_at": now - 269}, resume_window_seconds=270, **kwargs)
     assert (inside["idle_seconds"], inside["warm"]) == (269, True)
-    assert _window_refusal("sa-1", "default", 270, 270) is None  # continue runs at exactly the window
+    from tools.delegate_resume_cache import WARM, assess
+    assert assess(_event_obj(now - 270), profile=None, now=now).state == WARM  # continue runs at the window
 
     _configure({"resume_window_seconds": {"default": 270, "reviewer": 3540}})
     reviewer = dc.list_entry({**row, "profile": "reviewer"}, conversations=["parent-sess"], profile="default",

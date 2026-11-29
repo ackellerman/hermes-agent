@@ -456,7 +456,8 @@ def _visible_clause(conversations: Iterable[str]) -> tuple[str, tuple[Any, ...]]
 
 def list_entry(row: dict[str, Any], *, conversations: Iterable[str] = (), profile: Optional[str] = None,
                holder_label: Optional[str] = None, resume: Optional[dict[str, Any]] = None,
-               resume_window_seconds: Optional[int] = None, now: Optional[float] = None) -> dict[str, Any]:
+               resume_window_seconds: Optional[int] = None, now: Optional[float] = None,
+               clock: Any = None) -> dict[str, Any]:
     """One ``action='list'`` entry for a kept row: the ids the parent addresses it by, its status and whether
     this session may act on it. No brief, route or transcript: a listing stays small.
 
@@ -469,16 +470,23 @@ def list_entry(row: dict[str, Any], *, conversations: Iterable[str] = (), profil
     ``idle_seconds``, ``last_run_seconds`` (the run's length; None when unknown) and, over the profile's
     ``delegation.resume_window_seconds`` (resolved here when not passed, from the row's own profile), ``warm``:
     the child may still be continued while its prompt cache is warm. A window of 0 is no window, so it is warm.
+
+    *clock* is the child session's saved prompt-cache event. Given one, ``cache`` and ``warm`` come from
+    ``tools.delegate_resume_cache.assess`` — the same judge ``action='continue'`` acts on, including its exemption
+    for an interrupted run — so the listing says ``warm``, ``cold (~$<X> to resume)`` or ``none`` (nothing cached
+    to lose) with the age and window it used. Without one nothing is known to be cached, and ``warm`` keeps the
+    record-age reading above.
     """
     convs = [c for c in conversations if c]
     held_here = row.get("conversation_id") in convs or bool(
         set(row.get("prior_conversations") or ()) & set(convs))
     other_profile = bool(row.get("profile")) and bool(profile) and row.get("profile") != profile
     read_only = (not held_here) or other_profile
+    child_profile = row.get("profile") or profile
     window = resume_window_seconds
     if window is None:
         from tools.delegate_tool_config import _resume_window_seconds
-        window = _resume_window_seconds(row.get("profile"))
+        window = _resume_window_seconds(child_profile)
     at = time.time() if now is None else now
     record = resume if isinstance(resume, dict) else {}
     stopped_at = record.get("stopped_at")
@@ -489,6 +497,15 @@ def list_entry(row: dict[str, Any], *, conversations: Iterable[str] = (), profil
         idle_seconds = max(0, int(at - float(idle_since))) if isinstance(
             idle_since, (int, float)) and not isinstance(idle_since, bool) else None
     last_run = record.get("last_run_seconds")
+    warm = bool(window == 0 or (idle_seconds is not None and idle_seconds < window))
+    cache = None
+    if clock is not None:
+        from tools.delegate_resume_cache import assess, list_label, window_exempt
+        assessment = assess(clock, profile=child_profile, now=at, exempt=window_exempt(record))
+        cache = list_label(assessment)
+        warm = not assessment.cold
+        if assessment.window_seconds is not None:
+            window = assessment.window_seconds
     entry: dict[str, Any] = {
         "child_id": row.get("child_id"),
         "subagent_id": row.get("subagent_id"),
@@ -502,7 +519,8 @@ def list_entry(row: dict[str, Any], *, conversations: Iterable[str] = (), profil
         "last_run_seconds": (int(last_run) if isinstance(last_run, (int, float))
                              and not isinstance(last_run, bool) else None),
         "resume_window_seconds": window,
-        "warm": bool(window == 0 or (idle_seconds is not None and idle_seconds < window)),
+        "warm": warm,
+        "cache": cache or "none",  # tools.delegate_resume_cache.NONE: nothing cached to lose
     }
     if row.get("title"):
         entry["title"] = row["title"]

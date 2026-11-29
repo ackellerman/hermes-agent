@@ -4,9 +4,14 @@
 profile's window: its prompt cache is cold and the resume re-reads the whole prompt. A run that never ended on its
 own terms is a different case, and the durable record already says so: its ``outcome`` is ``interrupted`` (a gateway
 restart, a parent ``stop`` or a kill mid-run) or ``unknown`` (boot recovery and the dead-owner reclaim, which finish
-a run whose owner process died). Those children are resumable whatever their idle age, including when no idle age can
-be read at all — today's fail-closed branch — and only a finished run (``completed``, ``failed``, ``timeout``,
-``error``) is still refused.
+a run whose owner process died). Those children are resumable whatever their idle age, and only a finished run
+(``completed``, ``failed``, ``timeout``, ``error``) is still refused.
+
+The claim is about the outcome and nothing else, so every fixture below holds the rest constant: each child carries
+a saved, priced 5m clock event an hour past its 270 s window (``_event(clock.now - PAST)``) and the finished control
+carries the very same age, so the outcome alone decides between resuming and the refusal line. A child with no clock
+event has no window at all (nothing cached to lose), which would leave an interrupted record and a finished one
+indistinguishable here.
 
 Every sibling the rule covers is pinned separately: the two boot-recovery outcomes (``unknown`` with a readable age,
 ``interrupted`` with none), the dead-owner reclaim, a clean gateway-restart stop, a parent's stop, the finished
@@ -26,7 +31,7 @@ from unittest.mock import patch
 
 from tests.tools.test_delegate_continue_kept_children import _continue, _durable
 from tests.tools.test_delegate_resume_window import (
-    _Clock, _DEAD_PID, _db_path, _recover, _set_record, _set_row, _set_session, _spawned, _use_clock,
+    _Clock, _DEAD_PID, _db_path, _event, _recover, _set_record, _set_row, _set_session, _spawned, _use_clock,
 )
 from tools import delegate_tool_continue as dtc
 from tools import delegate_tool_resumable as resumable
@@ -64,7 +69,7 @@ def _resumed(monkeypatch, parent, sid, outcome, message="go on"):
     calls = _spy_start(monkeypatch)
     cont = _continue(parent, sid, message)
     assert "error" not in cont, cont
-    assert "resume window" not in cont.get("error", "") and "Spawn a fresh task" not in cont.get("error", ""), cont
+    assert "cold_ok=true" not in cont.get("error", "") and "prompt cache is cold" not in cont.get("error", ""), cont
     assert cont.get("status") == "dispatched", cont
     assert calls == [{"subagent_id": sid, "message": message, "outcome": outcome}], calls
     return cont
@@ -76,10 +81,12 @@ def test_boot_recovered_unknown_resumes_past_window(monkeypatch, tmp_path):
     """Boot recovery finished a run whose owner died with no gateway shutdown marked: ``outcome`` ``unknown``, no
     ``stopped_at`` (a boot must not make a long-dead child read as just stopped), and the session ended two hours
     before the continue — an idle age 7200 s, well past the 270 s window that refuses the same record under
-    ``completed``."""
+    ``completed``. Its saved clock event is an hour past that window as well, so the record's outcome is the only
+    reason the continue runs."""
     clock = _Clock()
     model, parent, sid = _spawned(tmp_path)
-    _set_session(parent, model.turns[0]["session_id"], ended_at=clock.now - 7200)
+    _set_session(parent, model.turns[0]["session_id"], ended_at=clock.now - 7200,
+                 prompt_cache_clock=_event(clock.now - PAST))
     _set_row(parent, sid, state="running", owner_pid=_DEAD_PID, owner_started_at=None, stop_cause=None)
     _recover(parent, sid)
     recovered = _durable(parent, sid)
@@ -96,11 +103,13 @@ def test_boot_recovered_unknown_resumes_past_window(monkeypatch, tmp_path):
 
 def test_boot_recovered_interrupted_resumes_with_no_idle_age(monkeypatch, tmp_path):
     """A gateway shutdown was marked before the process died, so boot recovery finishes the run as ``interrupted``
-    with no ``stopped_at``; the child's session carries no ``ended_at`` either, so no idle age can be read at all —
-    today's fail-closed branch — and the child still resumes."""
+    with no ``stopped_at``; the child's session carries no ``ended_at`` either, so neither the record nor the session
+    can date it (``_idle_seconds`` answers None). Its saved clock event is an hour past the 270 s window, which
+    refuses a finished child, so only the outcome exemption lets this one resume."""
     clock = _Clock()
     model, parent, sid = _spawned(tmp_path)
-    _set_session(parent, model.turns[0]["session_id"], ended_at=None)
+    _set_session(parent, model.turns[0]["session_id"], ended_at=None,
+                 prompt_cache_clock=_event(clock.now - PAST))
     _set_row(parent, sid, state="running", owner_pid=_DEAD_PID, owner_started_at=None,
              stop_cause=resumable.GATEWAY_SHUTDOWN)
     _recover(parent, sid)
@@ -109,6 +118,7 @@ def test_boot_recovered_interrupted_resumes_with_no_idle_age(monkeypatch, tmp_pa
     assert "stopped_at" not in recovered and recovered["last_run_seconds"] is None, recovered
 
     _use_clock(monkeypatch, dtc, clock)
+    # The record and the session cannot date this child; its only age is the saved clock event's, past the window.
     assert dtc._idle_seconds({"session_id": recovered["session_id"]}, recovered, parent, clock.now) is None
 
     _resumed(monkeypatch, parent, sid, "interrupted")
@@ -118,10 +128,12 @@ def test_boot_recovered_interrupted_resumes_with_no_idle_age(monkeypatch, tmp_pa
 
 def test_reclaimed_dead_owner_resumes_past_window(monkeypatch, tmp_path):
     """The dead-owner reclaim rather than boot recovery: the row is still ``running`` under a dead pid when the
-    continue claims it, so ``claim`` finishes it as ``unknown`` — and the child resumes an hour past the window."""
+    continue claims it, so ``claim`` finishes it as ``unknown`` — and the child resumes an hour past the window, its
+    saved clock event carrying the same age."""
     clock = _Clock()
     model, parent, sid = _spawned(tmp_path)
-    _set_session(parent, model.turns[0]["session_id"], ended_at=clock.now - PAST)
+    _set_session(parent, model.turns[0]["session_id"], ended_at=clock.now - PAST,
+                 prompt_cache_clock=_event(clock.now - PAST))
     _set_row(parent, sid, state="running", owner_pid=_DEAD_PID, owner_started_at=None, stop_cause=None)
     assert _durable(parent, sid)["state"] == "running"  # the reclaim, not recovery, is what finishes this one
     _use_clock(monkeypatch, dtc, clock)
@@ -133,10 +145,12 @@ def test_reclaimed_dead_owner_resumes_past_window(monkeypatch, tmp_path):
 def test_restart_stopped_child_resumes_past_window(monkeypatch, tmp_path):
     """A gateway restart stopped the child cleanly: ``record_stop`` stamped ``stopped_at`` with ``outcome``
     ``interrupted`` and ``stop_cause`` ``gateway_shutdown``. The idle age is readable and an hour past the window,
-    which is exactly what refuses it today."""
+    and the saved clock event carries the same age (the finished control below is refused at it): only the
+    ``interrupted`` outcome exempts this child."""
     clock = _Clock()
     _model, parent, sid = _spawned(tmp_path)
     _set_record(parent, sid, outcome="interrupted", stopped_at=clock.now - PAST)
+    _set_session(parent, _model.turns[0]["session_id"], prompt_cache_clock=_event(clock.now - PAST))
     _set_row(parent, sid, state="resumable", stop_cause=resumable.GATEWAY_SHUTDOWN)
     record = _durable(parent, sid)
     assert (record["outcome"], _stop_cause(parent, sid), record["state"]) == (
@@ -151,10 +165,11 @@ def test_restart_stopped_child_resumes_past_window(monkeypatch, tmp_path):
 def test_parent_stopped_child_resumes_past_window(monkeypatch, tmp_path):
     """A parent ``stop`` (or a kill) mid-run: ``status`` ``interrupted``, a fresh ``stopped_at`` and NO stop cause, so
     ``classify`` calls the row ``stopped`` (a person, no pin). It is still a record a continue can claim, and still
-    exempt — the exemption reads the outcome, never the cause."""
+    exempt — the exemption reads the outcome, never the cause — with its saved clock event an hour past the window."""
     clock = _Clock()
     _model, parent, sid = _spawned(tmp_path)
     _set_record(parent, sid, outcome="interrupted", stopped_at=clock.now - PAST)
+    _set_session(parent, _model.turns[0]["session_id"], prompt_cache_clock=_event(clock.now - PAST))
     _set_row(parent, sid, state="stopped", stop_cause=None)
     record = _durable(parent, sid)
     assert (record["outcome"], _stop_cause(parent, sid), record["state"]) == ("interrupted", None, "stopped"), record
@@ -166,20 +181,23 @@ def test_parent_stopped_child_resumes_past_window(monkeypatch, tmp_path):
 # ── the control: a finished run is still refused ────────────────────────────
 
 def test_finished_child_past_window_still_refused(monkeypatch, tmp_path):
-    """A run that ended on its own terms — ``completed``, and separately ``failed`` — one second past the window is
-    refused before anything is built, with today's exact text, and its claim is handed back."""
+    """A run that ended on its own terms — ``completed``, and separately ``failed`` — an hour past the window is
+    refused before anything is built, with the plan's line, and its claim is handed back. The age is the one every
+    exempt child above carries (``PAST``), so the outcome is the only difference between them."""
     from tools.delegate_tool_registry import _recent_subagents
 
     clock = _Clock()
     for outcome in ("completed", "failed"):
         model, parent, sid = _spawned(tmp_path / outcome)
         _use_clock(monkeypatch, dtc, clock)
-        _set_record(parent, sid, outcome=outcome, stopped_at=clock.now - (WINDOW + 1))
+        _set_record(parent, sid, outcome=outcome, stopped_at=clock.now - PAST)
+        _set_session(parent, model.turns[0]["session_id"], prompt_cache_clock=_event(clock.now - PAST))
         calls = _spy_start(monkeypatch)
         cont = _continue(parent, sid, "go on")
         assert cont.get("error") == (
-            f"Subagent '{sid}' (profile default) has been idle 4 min, past its 4 min resume window: its prompt "
-            "cache is cold. Spawn a fresh task instead, with a package of what it needs."), (outcome, cont)
+            f"Subagent '{sid}' (profile default) was idle 64 min, past its 4 min window: its prompt cache is cold; "
+            "continuing re-writes about 200000 tokens (~$0.50). Call continue again with cold_ok=true to proceed."
+        ), (outcome, cont)
         assert calls == [], (outcome, calls)  # never reached the start
         assert len(model.builds) == 1 and len(model.turns) == 1, outcome  # nothing built, nothing started
         assert _durable(parent, sid)["state"] == "completed", outcome  # not left `claimed`

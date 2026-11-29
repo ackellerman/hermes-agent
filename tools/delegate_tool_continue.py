@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from tools import delegate_tool_config
+from tools.delegate_resume_cache import window_exempt as _window_exempt
 from tools.delegate_tool_config import _get_max_concurrent_children, _get_max_spawn_depth
 from tools.registry import tool_error
 
@@ -268,40 +269,28 @@ def _idle_seconds(spec: dict[str, Any], record: Optional[dict[str, Any]], parent
     return max(0.0, now - float(ended)) if isinstance(ended, (int, float)) and not isinstance(ended, bool) else None
 
 
-def _window_exempt(record: Optional[dict[str, Any]]) -> bool:
-    """Whether the resume window does not apply to this child at all: true exactly when *record* says its run was
-    interrupted (``outcome`` ``interrupted`` or ``unknown``).
+def _resume_cache(spec: dict[str, Any], record: Optional[dict[str, Any]], parent_agent: Any, profile: Optional[str],
+                  now: float) -> Any:
+    """The child's cache as its saved clock event describes it (``tools.delegate_resume_cache.assess``).
 
-    The window prices a cold prompt cache against a run that ENDED and then sat idle. A child whose durable record
-    says ``interrupted`` (a gateway restart, a parent ``stop``, a kill mid-run) or ``unknown`` (boot recovery and the
-    dead-owner reclaim finish a run whose owner process died) never ended on its own terms, so its age says nothing
-    about whether its context is stale: it is resumable whatever the age, including when no age can be read. A spec
-    with no durable record (in-process only) is not exempt, and neither is a finished run."""
-    return isinstance(record, dict) and record.get("outcome") in ("interrupted", "unknown")
-
-
-def _window_refusal(sid: str, profile: Optional[str], idle: Optional[float], window: int) -> Optional[str]:
-    """The resume window's refusal text, or None when the continue may run. *idle* None = no idle age could be
-    read, which refuses (fail closed). A window of 0 is no window for that profile, so it never refuses."""
-    if window <= 0:
-        return None
-    name = profile or "unknown"
-    if idle is None:
-        return (f"Subagent '{sid}' (profile {name}) has no recorded idle age, so its {window // 60} min resume "
-                "window cannot be checked: its prompt cache may be cold. Spawn a fresh task instead, with a "
-                "package of what it needs.")
-    if idle <= window:
-        return None
-    return (f"Subagent '{sid}' (profile {name}) has been idle {int(idle) // 60} min, past its {window // 60} min "
-            "resume window: its prompt cache is cold. Spawn a fresh task instead, with a package of what it needs.")
+    The event is the child session's own (``sessions.prompt_cache_clock``, F4): no event, or one that reported no
+    cache tokens, means nothing is cached to lose and no window applies. The idle age is the event's ``sent_at``
+    (the cache's life starts at the request, F8); a hand-written or older event with no usable send time falls back
+    to :func:`_idle_seconds`, and a cache nobody can date is refused by the caller rather than called warm.
+    """
+    from tools.delegate_resume_cache import assess, read_clock
+    event = read_clock(parent_agent, spec.get("session_id"))
+    return assess(event, profile=profile, now=now,
+                  idle_fallback=lambda: _idle_seconds(spec, record, parent_agent, now))
 
 
 def continue_subagent(subagent_id: Optional[str], message: Optional[str], parent_agent: Any, *, background: bool,
-                      auto: bool = False) -> str:
+                      auto: bool = False, cold_ok: bool = False) -> str:
     """delegate_task(action='continue'): validate ownership and finished state, then run ``message`` as the
     child's next turn. Returns the usual dispatch handle (new delegation_id, same subagent_id) or, where the
     session joins children inline, the joined result. ``auto``: the ``delegation.auto_resume`` scheduler's
-    continue (``delegate_tool_auto_resume``), the same claim and dispatch on a stand-in for the parent."""
+    continue (``delegate_tool_auto_resume``), the same claim and dispatch on a stand-in for the parent.
+    ``cold_ok``: the parent has seen the cold cost of a resume past the window and takes it anyway."""
     sid, text = (subagent_id or "").strip(), (message or "").strip()
     if not sid or not text:
         return tool_error("action='continue' requires subagent_id (a finished child of yours) and a non-empty "
@@ -312,21 +301,30 @@ def continue_subagent(subagent_id: Optional[str], message: Optional[str], parent
     spec, record, err = _claim(sid, parent_agent, auto)
     if spec is None:
         return tool_error(err or _NOT_FOUND.format(sid=sid))
-    from tools.delegate_tool_config import _resume_window_seconds
+    from tools.delegate_resume_cache import COLD, no_age_line, refusal_line
     profile = _child_profile(spec, parent_agent)
-    window = _resume_window_seconds(profile)
-    # A cold prompt cache is not worth paying for: past the window (or with no idle age at all) refuse, and hand the
-    # claim back exactly as the failure path below does. The window prices a run that ENDED and then sat idle only:
-    # an interrupted one (its record's outcome ``interrupted`` or ``unknown``: a gateway restart, a crash, a stop
-    # mid-run) is resumed whatever its age, as a warm child is.
-    exempt = _window_exempt(record)
-    idle: Optional[float] = None
+    now = time.time()
+    # A cold prompt cache is not worth paying for unasked: past the child's window the continue runs nothing, states
+    # what the resume would cost, and a second call with cold_ok=true proceeds. The window prices a run that ENDED
+    # and then sat idle only: an interrupted one (its record's outcome ``interrupted`` or ``unknown``: a gateway
+    # restart, a crash, a stop mid-run) is resumed whatever its age, as a warm child is. The child's own clock event
+    # decides — its tier the window, its tokens the cost — and a child with no event (nothing cached to lose) has
+    # no window at all.
     stale: Optional[str] = None
-    if window > 0 and exempt:
+    if _window_exempt(record):
         logger.info("resume window: %s exempt (outcome %s)", sid, (record or {}).get("outcome"))
-    elif window > 0:
-        idle = _idle_seconds(spec, record, parent_agent, time.time())
-        stale = _window_refusal(sid, profile, idle, window)
+    else:
+        cache = _resume_cache(spec, record, parent_agent, profile, now)
+        if cache.no_window:
+            logger.info("resume window: %s has no clock event (nothing cached to lose); continuing", sid)
+        elif cache.undated:  # a window is set but no age can be read: fail closed
+            stale = no_age_line(sid, profile, cache.window_seconds or 0)
+        elif cache.state == COLD:
+            if cold_ok:
+                logger.info("resume window: %s is cold (%s tokens, %s); cold_ok=true takes it", sid, cache.tokens,
+                            cache.cost_usd if cache.cost_usd is not None else "unpriced")
+            else:
+                stale = refusal_line(sid, profile, cache)
     if stale:
         _release_resume(sid, spec)
         if record is not None:

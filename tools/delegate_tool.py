@@ -670,10 +670,12 @@ def _oneshot_spawn_budget(parent_agent: Any, requested: int) -> Optional[str]:
 def delegate_task(
     goal: Optional[str] = None, context: Optional[str] = None, tasks: Optional[list[dict[str, Any]]] = None,
     max_iterations: Optional[int] = None, role: Optional[str] = None, background: Optional[bool] = None,
-    output_schema: Optional[dict[str, Any]] = None, images: Optional[list[str]] = None, action: Optional[str] = None,
+    output_schema: Optional[dict[str, Any]] = None, images: Optional[list[str]] = None,
+    action: Optional[str] = None,
     subagent_id: Optional[str] = None, child_id: Optional[str] = None, message: Optional[str] = None,
     parent_agent=None, scope: Optional[str] = None, query: Optional[str] = None,
     credentials_cfg: Optional[dict[str, Any]] = None, origin: Optional[str] = None,
+    cold_ok: Optional[bool] = False,
 ) -> str:
     """Spawn child agents (single ``goal`` or ``tasks=[...]`` batch) or control running ones. ``action``
     list/steer/stop run synchronously and bypass the pause gate, depth limit and async dispatch. ``role`` is legacy
@@ -682,7 +684,8 @@ def delegate_task(
     kept children, or the whole profile's, filtered by a substring). ``origin`` names who asked for the spawn:
     ``model`` (passed only by the model's own call, ``run_agent._dispatch_delegate_task``; the only origin whose
     children may be kept, see ``tools.delegate_children``), an internal caller such as ``review``, or None (the
-    default: never kept)."""
+    default: never kept). ``cold_ok`` lets an ``action='continue'`` past its child's prompt-cache window run that
+    child after the call stated what re-writing the cache costs."""
     if parent_agent is None:
         return tool_error("delegate_task requires a parent agent context.")
     from tools.hosted_tool_policy import host_feature_refusal
@@ -695,7 +698,8 @@ def delegate_task(
         from tools.delegate_tool_continue import continue_subagent
         with spawn_origin(origin):  # a kept child's row follows the continue (tools/delegate_children.py)
             return continue_subagent(subagent_id, message, parent_agent,
-                                     background=is_truthy_value(background, default=False))
+                                     background=is_truthy_value(background, default=False),
+                                     cold_ok=is_truthy_value(cold_ok, default=False))
     if normalized_action in _CONTROL_ACTIONS:
         return _handle_control_action(normalized_action, subagent_id, message, parent_agent, child_id=child_id,
                                       scope=scope, query=query)
@@ -985,10 +989,17 @@ DELEGATE_TASK_SCHEMA = {
                 "course-correction text into one child (subagent_id or child_id "
                 "+ message) without stopping it; 'stop' = end one child "
                 "early (subagent_id or child_id; partial result still returns); 'continue' = give a FINISHED child a follow-up "
-                "(subagent_id + message): "
+                "(subagent_id + message, plus cold_ok once a cold resume is "
+                "confirmed): "
                 "it resumes its own conversation and returns like a spawn. "
                 "Control actions return immediately; goal/tasks are ignored unless spawning.",
                 enum=["spawn", "list", "steer", "stop", "continue"],
+            ),
+            "cold_ok": _p(
+                "boolean",
+                "For action='continue' on a kept child that has sat past its prompt-cache window: the call runs "
+                "nothing and returns the idle age, the window and what re-writing the cached prefix costs. Call "
+                "it again with cold_ok=true to pay that cost and continue anyway.",
             ),
             "subagent_id": _p("string", "Target for action='steer'/'stop', required for 'continue' (ids from the spawn response or action='list')."),
             "child_id": _p(
@@ -1021,7 +1032,7 @@ DELEGATE_TASK_SCHEMA = {
 }
 
 
-_LIVE_CONTROL_PARAMS = frozenset({"action", "subagent_id", "child_id", "message", "scope", "query"})
+_LIVE_CONTROL_PARAMS = frozenset({"action", "subagent_id", "child_id", "message", "scope", "query", "cold_ok"})
 
 
 def oneshot_delegate_function(function: dict) -> dict:

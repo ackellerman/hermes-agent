@@ -363,15 +363,26 @@ def _list_payload(parent_agent: Any, *, scope: Optional[str] = None, query: Opti
         profile = store.profile
 
         def entries_of(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            """This block's entries, with each IDLE child's durable record (one read) and its profile's window:
-            the listing shows how long it has been idle, how long its last run took, and whether it is warm."""
+            """This block's entries, with each IDLE child's durable record (one read), its saved prompt-cache
+            clock (one store read for the block) and its profile's window: the listing shows how long it has been
+            idle, how long its last run took, whether it is warm, and what a cold resume would cost."""
             labels = store.holder_labels([r.get("holder_session_id") for r in rows])
             idle_ids = [r["subagent_id"] for r in rows
                         if r.get("status") == IDLE and isinstance(r.get("subagent_id"), str)]
             resumes = read_records(parent_agent, idle_ids)
+            from tools.delegate_resume_cache import saved_clocks
+            session_of = {sid: (rec or {}).get("session_id") for sid, rec in resumes.items()}
+            clocks = saved_clocks(parent_agent, [s for s in session_of.values() if isinstance(s, str)])
+
+            def clock_for(row: dict[str, Any]) -> Any:
+                """The row's saved prompt-cache event (None when its record names no readable session)."""
+                session_id = session_of.get(str(row.get("subagent_id") or ""))
+                return clocks.get(session_id) if isinstance(session_id, str) else None
+
             return [list_entry(r, conversations=conversations, profile=profile,
                                holder_label=labels.get(str(r.get("holder_session_id") or "")),
                                resume=resumes.get(str(r.get("subagent_id") or "")),
+                               clock=clock_for(r),
                                resume_window_seconds=_resume_window_seconds(r.get("profile") or profile))
                     for r in rows]
 
