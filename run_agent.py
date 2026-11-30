@@ -800,20 +800,31 @@ class AIAgent(
         if not explicit and focus is None and getattr(self, "_delegate_depth", 0) > 0:
             return
         task_cfg = None
+        config_readable = True
         if not explicit and focus is None:
-            from agent.background_review import load_background_review_settings
-            enabled, task_cfg = load_background_review_settings()
+            from agent.background_review import (
+                _emit_skill_policy_diagnostic, load_background_review_settings_ex, resolve_skill_policy,
+            )
+            enabled, task_cfg, config_readable = load_background_review_settings_ex()
             if not enabled:
                 return
+            # An automatic skill-only trigger with no skill writer to offer does not fork at
+            # all: no prompt, no denied tool, no wasted review. Mixed and memory events still
+            # run (memory is unchanged); the spawn strips their skill half.
+            if review_skills and not review_memory:
+                policy = resolve_skill_policy(task_cfg, config_readable=config_readable)
+                if not policy.skill_writes_allowed:
+                    _emit_skill_policy_diagnostic(self, policy)
+                    return
 
         # Structural clone at the single chokepoint: the fork sanitizes in place, and a shallow copy would
         # alias the live history's nested tool_calls/content.
         # Structural clone at the single chokepoint every review path (automatic, /refine, idle-queue
         # deferral) goes through. See #100795.
         from agent.turn_finalizer import _clone_background_review_messages
-        kwargs = dict(messages_snapshot=_clone_background_review_messages(messages_snapshot),
+        kwargs: dict[str, Any] = dict(messages_snapshot=_clone_background_review_messages(messages_snapshot),
                       review_memory=review_memory, review_skills=review_skills, focus=focus, task_cfg=task_cfg,
-                      explicit=explicit)
+                      explicit=explicit, config_readable=config_readable)
         if focus is None and not explicit and _review_should_defer(self, task_cfg):
             from agent.review_idle_queue import QUEUE
             QUEUE.enqueue(self, _review_queue_key(self), kwargs)
@@ -823,14 +834,15 @@ class AIAgent(
     def _spawn_background_review_now(self, messages_snapshot: list[dict], review_memory: bool = False,
                                      review_skills: bool = False, focus: Optional[str] = None,
                                      task_cfg: Optional[dict[str, Any]] = None, _requeue_attempts: int = 0,
-                                     explicit: bool = False) -> None:
+                                     explicit: bool = False, config_readable: bool = True) -> None:
         """Spawn the background memory/skill review thread.
 
         ``threading.Thread`` is constructed here so tests patching ``run_agent.threading.Thread`` keep working.
         ``focus`` is /refine steering text; ``task_cfg`` is the pre-loaded config block (None on direct calls).
         ``explicit`` (/refine) forks under the ``refine_review`` write origin, keeping the full
         memory operation set. A deferred review preempted by a live turn is requeued (bounded)
-        rather than lost.
+        rather than lost. ``config_readable=False`` (automatic config-read failure) makes the
+        spawn suppress automatic skill writes instead of restoring the native write prompt.
         """
         from agent.background_review import (
             finish_background_review_run, prepare_background_review_run, spawn_background_review_thread,
@@ -844,14 +856,18 @@ class AIAgent(
             target, _prompt = spawn_background_review_thread(
                 self, messages_snapshot, review_memory=review_memory, review_skills=review_skills,
                 focus=focus, task_cfg=task_cfg, review_run=review_run, explicit=explicit,
+                config_readable=config_readable,
             )
+            if target is None:  # the automatic skill policy suppressed this event entirely
+                finish_background_review_run(self, review_run)
+                return
 
             def _target_with_requeue() -> None:
                 target()
                 self._maybe_requeue_preempted_review(review_run, dict(
                     messages_snapshot=messages_snapshot, review_memory=review_memory, review_skills=review_skills,
                     focus=focus, task_cfg=task_cfg, _requeue_attempts=_requeue_attempts + 1,
-                    explicit=explicit))
+                    explicit=explicit, config_readable=config_readable))
 
             # Carry the active profile into the review thread so MEMORY.md / skill review writes land in the
             # right profile.

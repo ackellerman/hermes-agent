@@ -452,6 +452,44 @@ auxiliary:
 With `enabled: false`, automatic post-turn forks do not spawn; manual
 `/refine` still works, with or without focus text.
 
+### Selecting the automatic skill policy (`skill_policy`)
+
+The automatic review covers two things: memory and skills. A profile can choose what the
+**skill** half does without changing memory reviews at all:
+
+```yaml
+auxiliary:
+  background_review:
+    skill_policy: native    # native (default) | off | path to a prompt file
+```
+
+| Value | Behaviour |
+|-------|-----------|
+| unset / `native` | The native prompts, byte-identical to the default review. |
+| `off` | No automatic skill writes. A skill-only trigger does not fork; on a mixed event the memory review still runs. |
+| a path | The file's text replaces the skill instruction. On a skills-only event it is the whole prompt; on a mixed event it is inserted after `**Skills**: `, so the native memory instruction is kept verbatim. |
+
+(`off` is a YAML boolean in config files; both the bare word and `false` are accepted as the
+off mode, and `true` reads as native.)
+
+A relative path is resolved against the profile home (`$HERMES_HOME`), never the process
+working directory, and must resolve inside that home. The file must be UTF-8, non-empty and
+at most 32 KiB. A missing, empty, oversized, non-UTF-8 or out-of-profile path is treated as
+`off` with a warning in `agent.log` and a one-time notice in the session — the native prompt
+is never restored from a broken setting, so a typo cannot silently re-enable skill writing.
+
+When the policy is off (or cannot be used), `skill_manage` is removed from the review's
+dispatch whitelist and from the prompt/deny wording, so the fork cannot write skills even if
+it asks; naming `skill_manage` in `extra_tools` does not re-arm it. `memory` and the
+read-only file tools stay available for a memory-due event. If the configuration itself
+cannot be read, automatic skill writes are suppressed the same way (with a warning) while
+memory reviews continue, rather than falling back to native skill writes.
+
+The selector covers **only** the automatic post-turn lane. Explicit `/refine` keeps the
+native prompts and the full write surface, and interactive skill editing and the idle
+curator are unaffected. The usual gates still apply to any write that does happen:
+`skills.write_approval` stages skill changes, and a locked skill still refuses edits.
+
 ### Capping review cost (`max_input_tokens`)
 
 The review loop replays the conversation on every provider request it makes,

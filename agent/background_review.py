@@ -16,6 +16,7 @@ import threading
 import time
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from agent.i18n import t
@@ -265,16 +266,35 @@ def _task_block(cfg: Any) -> dict[str, Any]:
     return task if isinstance(task, dict) else {}
 
 
+_CONFIG_READ_FAILURE_LOGGED = False
+
+
+def _read_background_review_task_config() -> tuple[dict[str, Any], bool]:
+    """``(auxiliary.background_review, readable)`` for a caller that must distinguish an UNSET
+    policy from a config it could not read: an unreadable block is ``({}, False)`` so the
+    automatic skill lane fails closed instead of silently behaving like the native default."""
+    global _CONFIG_READ_FAILURE_LOGGED
+    try:
+        from hermes_cli.config import load_config_readonly
+        return _task_block(load_config_readonly()), True
+    except Exception:
+        if not _CONFIG_READ_FAILURE_LOGGED:
+            _CONFIG_READ_FAILURE_LOGGED = True
+            logger.warning(
+                "Failed to read auxiliary.background_review; the review keeps running with "
+                "native memory behavior, but automatic skill writes are suppressed "
+                "(the configured skill_policy cannot be known)",
+                exc_info=True,
+            )
+        return {}, False
+
+
 def _background_review_task_config(task_cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """``auxiliary.background_review`` (or ``{}`` on any failure); pass a pre-loaded ``task_cfg``
     so the spawn / resolve / prompt paths do not re-read config on every turn."""
     if task_cfg is not None:
         return task_cfg if isinstance(task_cfg, dict) else {}
-    try:
-        from hermes_cli.config import load_config_readonly
-        return _task_block(load_config_readonly())
-    except Exception:
-        return {}
+    return _read_background_review_task_config()[0]
 
 
 def _context_derived_review_input_budget(review_agent: Any = None) -> int:
@@ -301,9 +321,11 @@ def _review_input_token_budget(
     return budget if budget > 0 else None
 
 
-def load_background_review_settings() -> tuple[bool, dict[str, Any]]:
-    """Single config read -> ``(enabled, task_cfg)``. Fail-open (``enabled=True``) so a broken
-    config never silently disables reviews — but WARN so the cost is visible."""
+def load_background_review_settings_ex() -> tuple[bool, dict[str, Any], bool]:
+    """Single config read -> ``(enabled, task_cfg, config_readable)``. Fail-open on ``enabled``
+    (``True``) so a broken config never silently disables reviews — but WARN so the cost is
+    visible. ``config_readable=False`` also fails CLOSED on automatic skill writes: the spawn
+    treats the skill policy as off rather than falling back to the native write prompt."""
     from agent.safe_worker_policy import safe_worker_enabled
     from gateway.session_finite import finite_turn_required
 
@@ -311,19 +333,26 @@ def load_background_review_settings() -> tuple[bool, dict[str, Any]]:
     # takes the daemon review thread with it; the long-lived gateway would otherwise fork a
     # ~30K-token review after the viewer has already gone.
     if safe_worker_enabled() or finite_turn_required() is True:
-        return False, {}
+        return False, {}, True
     try:
         from hermes_cli.config import load_config_readonly
         from utils import is_truthy_value
         task = _task_block(load_config_readonly())
-        return is_truthy_value(task.get("enabled"), default=True), task
+        return is_truthy_value(task.get("enabled"), default=True), task, True
     except Exception:
         logger.warning(
             "Failed to read background_review.enabled; leaving automatic "
-            "review enabled (fail-open)",
+            "review enabled (fail-open); automatic skill writes are suppressed "
+            "because skill_policy cannot be read (fail-closed)",
             exc_info=True,
         )
-        return True, {}
+        return True, {}, False
+
+
+def load_background_review_settings() -> tuple[bool, dict[str, Any]]:
+    """``(enabled, task_cfg)``; see :func:`load_background_review_settings_ex`."""
+    enabled, task, _config_readable = load_background_review_settings_ex()
+    return enabled, task
 
 
 def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
@@ -602,9 +631,15 @@ _SKILL_REVIEW_PROMPT = (
     "stop. Otherwise, act."
 )
 
-_COMBINED_REVIEW_PROMPT = (
+# The memory half of the native combined prompt, kept separate so a custom skill policy can
+# replace ONLY the skill instruction on a mixed event (``_COMBINED_MEMORY_PREFIX`` + the custom
+# text); unset still composes the byte-identical native prompt below.
+_COMBINED_MEMORY_PREFIX = (
     "Review the conversation above and update two things:\n\n"
-    "**Memory**: " + _MEMORY_ROUTING_BLOCK +
+    "**Memory**: " + _MEMORY_ROUTING_BLOCK
+)
+
+_COMBINED_SKILL_SECTION = (
     "**Skills**: how to do this class of task. Be ACTIVE — most sessions produce at least one "
     "skill update. A pass that does nothing is a missed learning opportunity, not a neutral "
     "outcome.\n\n"
@@ -653,6 +688,8 @@ _COMBINED_REVIEW_PROMPT = (
     "Act on whichever of the two dimensions has real signal. If genuinely nothing stands out on "
     "either, say 'Nothing to save.' and stop — but don't reach for that conclusion as a default."
 )
+
+_COMBINED_REVIEW_PROMPT = _COMBINED_MEMORY_PREFIX + _COMBINED_SKILL_SECTION
 
 
 def _preview(text: str, limit: int) -> str:
@@ -1242,15 +1279,24 @@ def _track_review_fork(agent: Any, review_agent: Any, *, register: bool) -> None
 
 def _review_tool_whitelist(
     review_agent: Any, task_cfg: Optional[dict[str, Any]], review_memory: bool = False,
+    skills_allowed: bool = True,
 ) -> tuple[set, set]:
     """``(whitelist, configured_extra_tools)`` for the review fork — DISPATCH-side only, so the
-    advertised ``tools[]`` stays byte-identical to the parent's (prompt-cache parity)."""
+    advertised ``tools[]`` stays byte-identical to the parent's (prompt-cache parity).
+
+    ``skills_allowed=False`` is the off/missing automatic skill policy: ``skill_manage`` never
+    enters the whitelist, and is discarded from ``extra_tools`` too so a configured extra tool
+    cannot re-arm it. Memory stays available when the event was memory-due."""
     from model_tools import get_tool_definitions
     # Gate the built-in memory tool on BOTH the profile's memory flags and the trigger that fired
     # (#105921): a skill-nudge review never gets the memory tool, so an unattended fork cannot
     # act on the memory tool's "consolidate now" hint and delete entries no one reviewed.
     memory_on = review_agent._memory_enabled or review_agent._user_profile_enabled
-    review_toolsets = ["memory", "skills"] if memory_on and review_memory else ["skills"]
+    review_toolsets: list[str] = []
+    if memory_on and review_memory:
+        review_toolsets.append("memory")
+    if skills_allowed:
+        review_toolsets.append("skills")
     whitelist = {t["function"]["name"] for t in get_tool_definitions(enabled_toolsets=review_toolsets, quiet_mode=True)}
     # Read-only file tools: denying read_file/search_files caused a per-review denial storm that
     # starved the loop (read_file also registers the read with the read-before-write guard).
@@ -1280,6 +1326,10 @@ def _review_tool_whitelist(
             configured_extra_tools = {name.strip() for name in extra_raw if isinstance(name, str) and name.strip()}
     except Exception:
         logger.debug("background_review extra_tools parse failed", exc_info=True)
+    if not skills_allowed:
+        # off/missing policy: `extra_tools` can only ADD to the whitelist, so it must not be
+        # able to re-arm the writer the policy removed.
+        configured_extra_tools.discard("skill_manage")
     return whitelist | configured_extra_tools, configured_extra_tools
 
 
@@ -1317,33 +1367,48 @@ def release_cache_parity_fork(
 def _run_review_fork(
     agent: Any, messages_snapshot: list[dict], prompt: str, task_cfg: Optional[dict[str, Any]],
     review_run: Optional[_BackgroundReviewRun], st: _ReviewForkState, review_memory: bool = False,
-    explicit: bool = False,
+    explicit: bool = False, skills_allowed: bool = True,
 ) -> None:
     """Fork phase (inside thread-scoped silence): build the fork, run the prompt under the tool
     whitelist, snapshot its messages/usage, release its clients. Partial progress lands on ``st``
     so the caller's error path still sees usage and the fork to clean up. ``explicit`` (/refine)
     keeps the ``background_review`` origin (curator/skill guards still apply) but marks the fork
-    attended, so the unattended-only memory delete gate leaves the full operation set available."""
+    attended, so the unattended-only memory delete gate leaves the full operation set available.
+    ``skills_allowed`` is the resolved automatic skill policy (always true for /refine): false
+    removes ``skill_manage`` from the dispatch whitelist, the prompt wording and the deny text."""
     st.review_agent, _rt, _routed = build_cache_parity_fork(
         agent, task_cfg, max_iterations=_REVIEW_MAX_ITERATIONS)
     st.review_agent._review_attended = explicit
     _track_review_fork(agent, st.review_agent, register=True)
     from hermes_cli.plugins import set_thread_tool_whitelist, clear_thread_tool_whitelist
-    review_whitelist, configured_extra_tools = _review_tool_whitelist(st.review_agent, task_cfg, review_memory)
+    review_whitelist, configured_extra_tools = _review_tool_whitelist(
+        st.review_agent, task_cfg, review_memory, skills_allowed)
     extra_list = ", ".join(sorted(configured_extra_tools))
     deny_extra = f" Configured extra tools also allowed: {extra_list}." if configured_extra_tools else ""
     prompt_extra = f" Exception — these configured tools are also allowed: {extra_list}." if configured_extra_tools else ""
     # Keep the deny/prompt wording in sync with the whitelist: a memory-less review must not
-    # tell the model that memory is available, or it will burn iterations on denied calls.
-    memory_phrase_deny = " and memory for notes (add only)" if "memory" in review_whitelist else ""
-    memory_phrase_prompt = "memory and skill " if "memory" in review_whitelist else "skill "
+    # tell the model that memory is available, and a review whose skill writer the automatic
+    # policy removed must not tell it that skill_manage is, or it will burn iterations on
+    # denied calls.
+    has_memory = "memory" in review_whitelist
+    has_skills = "skill_manage" in review_whitelist
+    if has_skills:
+        allowed_read = "skill_view/skills_list/read_file/search_files to read, " \
+                       "skill_manage(action='patch'|...) to change skills"
+        memory_phrase_deny = " and memory for notes (add only)" if has_memory else ""
+        allowed_here = allowed_read + memory_phrase_deny
+        memory_phrase_prompt = "memory and skill " if has_memory else "skill "
+    else:
+        allowed_here = "read_file/search_files to read"
+        if has_memory:
+            allowed_here += " and memory for notes (add only)"
+        memory_phrase_prompt = "memory " if has_memory else ""
+    memory_phrase_prompt = memory_phrase_prompt or "skill "
     set_thread_tool_whitelist(
         review_whitelist,
         deny_msg_fmt=(
             "Background review denied non-whitelisted tool: "
-            "{tool_name}. Allowed here: skill_view/skills_list/read_file/search_files to read, "
-            "skill_manage(action='patch'|...) to change skills"
-            + memory_phrase_deny + "." + deny_extra + " Do not retry {tool_name}."
+            "{tool_name}. Allowed here: " + allowed_here + "." + deny_extra + " Do not retry {tool_name}."
         ),
     )
     with suppress(Exception):
@@ -1389,12 +1454,13 @@ def _publish_review_summary(agent: Any, actions: list[str]) -> None:
 def _run_review_in_thread(
     agent: Any, messages_snapshot: list[dict], prompt: str,
     task_cfg: Optional[dict[str, Any]] = None, review_run: Optional[_BackgroundReviewRun] = None,
-    review_memory: bool = False, explicit: bool = False,
+    review_memory: bool = False, explicit: bool = False, skills_allowed: bool = True,
 ) -> None:
     """Daemon-thread worker: build the fork, run the prompt, surface the action summary via
     ``agent._safe_print`` / ``background_review_callback``. ``review_run`` (from
     :func:`prepare_background_review_run`) cancelled before the first provider call aborts
-    without entering ``run_conversation()``.
+    without entering ``run_conversation()``. ``skills_allowed`` is the resolved automatic skill
+    policy (false removes ``skill_manage`` from the dispatch whitelist and wording).
 
     See #84423.
     """
@@ -1432,7 +1498,8 @@ def _run_review_in_thread(
         # to devnull and leaves all other threads on the real streams.
         from tools.skills_tool import bind_turn_secret_capture
         with thread_scoped_silence(), bind_turn_secret_capture(_bg_review_skip_secret):
-            _run_review_fork(agent, messages_snapshot, prompt, task_cfg, review_run, st, review_memory, explicit)
+            _run_review_fork(agent, messages_snapshot, prompt, task_cfg, review_run, st, review_memory,
+                             explicit, skills_allowed)
         # A buggy/legacy tool response shape must NOT take down the whole review (the outer
         # except would discard every action the fork DID complete), so coerce to an empty list.
         try:
@@ -1488,23 +1555,243 @@ _PROMPT_NAME_BY_SCOPE = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Automatic skill policy (`auxiliary.background_review.skill_policy`)
+#
+# Scope: the AUTOMATIC post-turn lane only — the fork spawned by a due memory/skill nudge.
+# Explicit `/refine` (attended, user-requested) keeps the native prompts and the native
+# skill writer. Interactive skill editing and the idle curator are outside this selector:
+# they keep their own writers and are not gated by it.
+#
+#   unset / "native"  native prompts, byte-identical (the default; nothing changes)
+#   "off"             automatic skill writes are suppressed: a skill-only event does not
+#                     fork, and on a mixed event the memory review still runs with the
+#                     memory prompt and with `skill_manage` removed from the dispatcher
+#                     whitelist (and from `extra_tools`, so it cannot be re-armed)
+#   a path            a UTF-8 prompt file inside the profile home replaces the skill
+#                     instruction: on a skills-only event it is the whole prompt, on a mixed
+#                     event it replaces only the **Skills** half and the native memory
+#                     instruction is preserved verbatim
+#
+# Missing, empty, oversized, non-UTF-8 or out-of-profile paths behave like "off" with a
+# visible diagnostic: no native fallback (a typo must not silently restore skill writing),
+# memory still runs, and the file's contents are never logged.
+_SKILL_POLICY_NATIVE = "native"
+_SKILL_POLICY_OFF = "off"
+_SKILL_POLICY_CUSTOM = "custom"
+_SKILL_POLICY_MAX_BYTES = 32 * 1024
+
+
+@dataclass(frozen=True)
+class SkillPolicy:
+    """Resolved automatic-skill policy for one profile.
+
+    ``mode`` is ``native`` (unchanged behavior), ``off`` (no automatic skill writes) or
+    ``custom`` (``prompt`` replaces the skill instruction). ``diagnostic`` is a user-facing,
+    content-free reason for a policy that had to fall back to ``off``; ``source`` is the
+    resolved file for ``custom`` (or the rejected config value)."""
+
+    mode: str = _SKILL_POLICY_NATIVE
+    prompt: Optional[str] = None
+    diagnostic: Optional[str] = None
+    source: Optional[str] = None
+
+    @property
+    def skill_writes_allowed(self) -> bool:
+        """Whether the automatic lane may fork with `skill_manage` at all."""
+        return self.mode != _SKILL_POLICY_OFF
+
+
+def _skill_policy_unusable(value: str, reason: str) -> SkillPolicy:
+    """A configured policy that cannot be used: suppress automatic skill writes (never fall
+    back to native), keep the diagnostic content-free."""
+    return SkillPolicy(
+        mode=_SKILL_POLICY_OFF,
+        source=value,
+        diagnostic=(
+            f"auxiliary.background_review.skill_policy {value!r} {reason}; automatic skill "
+            "writes are suppressed for this profile. Memory reviews are unchanged."
+        ),
+    )
+
+
+def _load_skill_policy_file(value: str, *, home: Optional[Any] = None) -> SkillPolicy:
+    """Resolve and read a custom policy prompt: relative paths are taken under the profile
+    home, absolute paths must stay inside it, and the file is bounded UTF-8. Ambient cwd is
+    never used, so two profiles cannot pick up each other's policy file."""
+    try:
+        from hermes_constants import get_hermes_home
+        profile_home = Path(home) if home is not None else get_hermes_home()
+    except Exception as exc:  # no profile home -> cannot place the file
+        return _skill_policy_unusable(value, f"could not be resolved against a profile home ({exc})")
+    if "\x00" in value:
+        return _skill_policy_unusable(value, "is not a usable path")
+    candidate = Path(value).expanduser()
+    if not candidate.is_absolute():
+        candidate = profile_home / candidate
+    try:
+        real_home = os.path.realpath(profile_home)
+        real_path = os.path.realpath(candidate)
+    except OSError as exc:
+        return _skill_policy_unusable(value, f"could not be resolved ({exc.__class__.__name__})")
+    try:
+        inside_home = os.path.commonpath(
+            [os.path.normcase(real_home), os.path.normcase(real_path)]
+        ) == os.path.normcase(real_home)
+    except ValueError:  # different drives (Windows)
+        inside_home = False
+    if not inside_home:
+        return _skill_policy_unusable(value, "must resolve inside the profile home")
+    try:
+        if not os.path.isfile(real_path):
+            return _skill_policy_unusable(value, "does not exist or is not a regular file")
+        size = os.stat(real_path).st_size
+    except OSError as exc:
+        return _skill_policy_unusable(value, f"could not be read ({exc.__class__.__name__})")
+    if size == 0:
+        return _skill_policy_unusable(value, "is empty")
+    if size > _SKILL_POLICY_MAX_BYTES:
+        return _skill_policy_unusable(value, f"exceeds {_SKILL_POLICY_MAX_BYTES} bytes")
+    try:
+        with open(real_path, "rb") as handle:
+            data = handle.read(_SKILL_POLICY_MAX_BYTES + 1)
+    except OSError as exc:
+        return _skill_policy_unusable(value, f"could not be read ({exc.__class__.__name__})")
+    if len(data) > _SKILL_POLICY_MAX_BYTES:  # grew between stat and read
+        return _skill_policy_unusable(value, f"exceeds {_SKILL_POLICY_MAX_BYTES} bytes")
+    try:
+        text = data.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return _skill_policy_unusable(value, "is not valid UTF-8")
+    if not text:
+        return _skill_policy_unusable(value, "is empty")
+    return SkillPolicy(mode=_SKILL_POLICY_CUSTOM, prompt=text, source=real_path)
+
+
+def resolve_skill_policy(
+    task_cfg: Optional[dict[str, Any]] = None, *, config_readable: bool = True,
+    home: Optional[Any] = None,
+) -> SkillPolicy:
+    """Resolve ``auxiliary.background_review.skill_policy`` for this profile.
+
+    Unset/``native`` -> :class:`SkillPolicy` mode ``native`` (no behavior change). An
+    unreadable config -> ``off`` with a diagnostic (never a silent native fallback). A
+    non-string value is rejected rather than coerced. ``home`` overrides the profile home
+    (tests / explicit callers); production always uses :func:`hermes_constants.get_hermes_home`."""
+    if task_cfg is None:
+        task_cfg, read_ok = _read_background_review_task_config()
+        config_readable = config_readable and read_ok
+    if not config_readable:
+        return SkillPolicy(
+            mode=_SKILL_POLICY_OFF,
+            diagnostic=(
+                "auxiliary.background_review could not be read; automatic skill writes are "
+                "suppressed for this profile. Memory reviews are unchanged."
+            ),
+        )
+    raw = _background_review_task_config(task_cfg).get("skill_policy")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return SkillPolicy()
+    # YAML 1.1 reads bare ``off``/``on`` as booleans (and many operators write it that way), so
+    # map the boolean spellings onto the same two modes instead of rejecting a working config.
+    if raw is False:
+        return SkillPolicy(mode=_SKILL_POLICY_OFF, source="off")
+    if raw is True:
+        return SkillPolicy(source="native")
+    if not isinstance(raw, str):
+        return _skill_policy_unusable(
+            repr(raw), "must be 'native', 'off', or a path to a prompt file")
+    value = raw.strip()
+    if value.lower() == _SKILL_POLICY_NATIVE:
+        return SkillPolicy(source=value)
+    if value.lower() == _SKILL_POLICY_OFF:
+        return SkillPolicy(mode=_SKILL_POLICY_OFF, source=value)
+    return _load_skill_policy_file(value, home=home)
+
+
+def _emit_skill_policy_diagnostic(agent: Any, policy: SkillPolicy) -> None:
+    """Surface a fallback-to-off policy once per agent (log every time): a silent skip or a
+    silent native fallback is what this selector must not do."""
+    if not policy.diagnostic:
+        return
+    logger.warning("%s", policy.diagnostic)
+    if getattr(agent, "_warned_bg_skill_policy", False):
+        return
+    agent._warned_bg_skill_policy = True
+    emit = getattr(agent, "_emit_warning", None)
+    if callable(emit):
+        with suppress(Exception):
+            emit(policy.diagnostic)
+
+
+def resolve_review_prompt(
+    agent: Any, task_cfg: Optional[dict[str, Any]] = None, *, review_memory: bool,
+    review_skills: bool, explicit: bool = False, config_readable: bool = True,
+    policy: Optional[SkillPolicy] = None,
+) -> tuple[Optional[str], bool, bool, SkillPolicy]:
+    """``(prompt, review_memory, review_skills, policy)`` for one review fork.
+
+    ``prompt is None`` means this event must not fork at all (a skill-only trigger while
+    automatic skill writes are suppressed). ``explicit`` (/refine) bypasses the selector: the
+    attended lane keeps its native prompt and full writer, exactly as before. The per-agent
+    prompt overrides (``agent._SKILL_REVIEW_PROMPT`` etc.) still win in ``native`` mode; in an
+    ``off`` event they cannot re-introduce skill instructions because the skill half is never
+    selected, and in ``custom`` mode the selector's text is authoritative for skills (the mixed
+    prompt keeps the module's native memory half verbatim, so an instance override of the whole
+    combined prompt is not used there)."""
+    if explicit:
+        return _prompt_for_scope(agent, review_memory, review_skills), review_memory, review_skills, SkillPolicy()
+    if policy is None:
+        policy = resolve_skill_policy(task_cfg, config_readable=config_readable)
+    if policy.mode == _SKILL_POLICY_NATIVE:
+        return _prompt_for_scope(agent, review_memory, review_skills), review_memory, review_skills, policy
+    if policy.mode == _SKILL_POLICY_CUSTOM and review_skills:
+        custom_prompt = policy.prompt or ""
+        if review_memory:
+            # Native memory instruction verbatim; only the skill instruction is replaced.
+            return _COMBINED_MEMORY_PREFIX + "**Skills**: " + custom_prompt, True, True, policy
+        return custom_prompt, False, True, policy
+    # off, or custom on an event whose skill trigger did not fire: keep memory, drop skills.
+    if review_memory and (
+        getattr(agent, "_memory_enabled", False) or getattr(agent, "_user_profile_enabled", False)
+    ):
+        return _prompt_for_scope(agent, True, False), True, False, policy
+    return None, False, False, policy
+
+
+def _prompt_for_scope(agent: Any, review_memory: bool, review_skills: bool) -> str:
+    """The native prompt for a scope, honoring the supported per-agent instance override
+    (``agent._MEMORY_REVIEW_PROMPT`` / ``_SKILL_REVIEW_PROMPT`` / ``_COMBINED_REVIEW_PROMPT``)."""
+    name = _PROMPT_NAME_BY_SCOPE[(review_memory, review_skills)]
+    return getattr(agent, name, globals()[name])
+
+
 def spawn_background_review_thread(
     agent: Any, messages_snapshot: list[dict], review_memory: bool = False,
     review_skills: bool = False, focus: Optional[str] = None,
     task_cfg: Optional[dict[str, Any]] = None, review_run: Optional[_BackgroundReviewRun] = None,
-    explicit: bool = False,
+    explicit: bool = False, config_readable: bool = True,
 ):
     """Return ``(target, prompt)``; the caller builds the ``threading.Thread`` so test patches of
     ``run_agent.threading.Thread`` keep working. ``focus`` (``/refine [instructions]``) is appended
     to the chosen prompt; automatic reviews pass ``None``. ``task_cfg`` is the pre-loaded
     ``auxiliary.background_review`` block; when omitted it is read once here. ``explicit``
     (/refine) propagates to the fork's write origin so user-requested reviews keep the full
-    memory operation set."""
+    memory operation set and the native prompts; the automatic ``skill_policy`` applies only when
+    ``explicit`` is false. Returns ``(None, None)`` when the policy suppresses this event
+    entirely (a skill-only trigger with automatic skill writes off)."""
     if task_cfg is None:
-        task_cfg = _background_review_task_config()
-    # Per-agent overrides (agent._MEMORY_REVIEW_PROMPT etc.) keep working.
-    name = _PROMPT_NAME_BY_SCOPE[(review_memory, review_skills)]
-    prompt = getattr(agent, name, globals()[name])
+        task_cfg, config_readable = _read_background_review_task_config()
+    policy = resolve_skill_policy(task_cfg, config_readable=config_readable)
+    prompt, review_memory, review_skills, policy = resolve_review_prompt(
+        agent, task_cfg, review_memory=review_memory, review_skills=review_skills,
+        explicit=explicit, config_readable=config_readable, policy=policy,
+    )
+    if prompt is None:
+        _emit_skill_policy_diagnostic(agent, policy)
+        return None, None
+    if not explicit:
+        _emit_skill_policy_diagnostic(agent, policy)
     if focus := (focus or "").strip():
         prompt = (
             f"{prompt}\n\nThe user explicitly requested this review with the following "
@@ -1514,7 +1801,8 @@ def spawn_background_review_thread(
     def _target() -> None:  # resolves _run_review_in_thread at call time (tests patch it)
         _run_review_in_thread(
             agent, messages_snapshot, prompt, task_cfg=task_cfg, review_run=review_run,
-            review_memory=review_memory, explicit=explicit)
+            review_memory=review_memory, explicit=explicit,
+            skills_allowed=policy.skill_writes_allowed)
 
     return _target, prompt
 
@@ -1523,8 +1811,12 @@ __all__ = [
     "_COMBINED_REVIEW_PROMPT",
     "_MEMORY_REVIEW_PROMPT",
     "_SKILL_REVIEW_PROMPT",
+    "SkillPolicy",
     "build_memory_write_metadata",
     "load_background_review_settings",
+    "load_background_review_settings_ex",
+    "resolve_review_prompt",
+    "resolve_skill_policy",
     "spawn_background_review_thread",
     "summarize_background_review_actions",
 ]

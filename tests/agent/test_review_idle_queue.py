@@ -195,8 +195,8 @@ def _wrapper_agent(monkeypatch, defer="auto", managed=True):
     calls = {"enqueued": [], "spawned": []}
 
     monkeypatch.setattr(
-        "agent.background_review.load_background_review_settings",
-        lambda: (True, {"defer": defer}),
+        "agent.background_review.load_background_review_settings_ex",
+        lambda: (True, {"defer": defer}, True),
     )
     monkeypatch.setattr(
         riq, "review_targets_managed_local", lambda a, cfg: managed
