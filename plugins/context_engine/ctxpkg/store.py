@@ -10,6 +10,10 @@ Layout, under ``<HERMES_HOME>/ctxpkg/<compression-lineage root>/`` (mode 0700):
 * ``warm.json`` — the turn counter and each ref's last-use turn; ``recall`` and a mention in the assistant text of
   a finished turn renew it.
 
+Beside the lineage directories, ``<HERMES_HOME>/ctxpkg/index.db`` is the seat's index (``index.py``): every
+``write_episode`` of every lineage adds one entry row and one full-text row there. It is fail-open: an index
+error is logged at DEBUG and the episode is written all the same.
+
 The lineage root is the same walk ``agent/prompt_cache_scope.py`` uses, so a compaction that rotates the physical
 session id keeps writing to one store. It is that walk only: a ``--source tool`` rotation root
 (``prompt_cache_scope.conversation_id`` follows it) is not followed here, so a tool-source gateway that rotates
@@ -20,6 +24,7 @@ serialises the ``warm.json`` read-modify-write between ``recall``'s tool thread 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import tempfile
@@ -31,6 +36,7 @@ from typing import Any, Iterable
 
 from hermes_constants import get_hermes_home
 
+_logger = logging.getLogger(__name__)
 # A ref is exactly ep-<four ASCII digits>; ``[0-9]`` because ``\d`` also matches non-ASCII digits.
 RECALL_REF_RE = re.compile(r"ep-[0-9]{4}")
 # A session id becomes one path component under ``<home>/ctxpkg/``: only these characters, and never "." or "..".
@@ -214,7 +220,23 @@ class EpisodeStore:
                 "summary": summary,
             }
             self._append_index(row)
+        # Outside the lock: the seat index has its own (SQLite) locking and a 5-second busy timeout.
+        self._index_entry(row, text)
         return ref
+
+    def _index_entry(self, row: dict[str, Any], text: str) -> None:
+        """Insert the episode into the seat index ``<home>/ctxpkg/index.db``; never raises.
+
+        ``index.add_entry`` already swallows and logs its own errors; the guard here also covers a failing
+        import, so writing an episode never depends on the index.
+        """
+        try:
+            from . import index as _index
+
+            _index.add_entry(self.root.parent, lineage=self.root.name, ref=row["ref"], text=text,
+                             created_at=row["created_at"], summary=row["summary"], ids=row["ids"])
+        except Exception:
+            _logger.debug("ctxpkg index hook failed for %s/%s", self.root.name, row.get("ref"), exc_info=True)
 
     def take_refs(self, count: int) -> list[str]:
         """*count* consecutive free refs, reserved under the same lock ``write_episode`` holds.
