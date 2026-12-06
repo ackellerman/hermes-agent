@@ -2,8 +2,8 @@
 
 Settings (``ctxpkg.embed.*``): ``url`` (default ``http://127.0.0.1:8083``), ``model`` (sent as the ``model``
 field; no default: the model is chosen by the plan's spike, and with none configured this module makes no
-call at all), ``max_chars`` (the cut applied to every text sent, standing in for the model's maximum input)
-and ``query_prefix`` (prepended to a search query only). Pooling is a flag of the server, not of this client.
+call at all) and ``query_prefix`` (prepended to a search query only). Every text sent is cut to ``MAX_CHARS``
+(8,000, standing in for the model's maximum input); a redirect is an error and is never followed. Pooling is a flag of the server, not of this client.
 
 One vector per entry, embedded from its summary, its ids and the first 3,000 and last 1,000 characters of its
 text, cut by characters; stored L2-normalised as little-endian float32 in ``entries.vector`` with the model's
@@ -37,11 +37,14 @@ from . import index as _index
 logger = logging.getLogger(__name__)
 
 DEFAULT_URL = "http://127.0.0.1:8083"
-DEFAULT_MAX_CHARS = 8_000
+# The cut applied to every text sent (it stands in for the model's maximum input). A constant, not a setting.
+MAX_CHARS = 8_000
 HEAD_CHARS = 3_000
 TAIL_CHARS = 1_000
 MISSING_LIMIT = 20
 MISSING_TIMEOUT_SECONDS = 5.0
+# All the requests of one ``embed_missing`` call together: what one compaction may spend on embeddings.
+MISSING_BUDGET_SECONDS = 5.0
 QUERY_TIMEOUT_SECONDS = 3.0
 _MAX_RESPONSE_BYTES = 8_000_000
 
@@ -60,7 +63,6 @@ class EmbedSettings:
 
     url: str = DEFAULT_URL
     model: str = ""
-    max_chars: int = DEFAULT_MAX_CHARS
     query_prefix: str = ""
 
     @property
@@ -76,19 +78,24 @@ def read_settings(raw: Any) -> EmbedSettings:
     if not url.lower().startswith(("http://", "https://")):
         url = DEFAULT_URL
     model = block.get("model")
-    max_chars = block.get("max_chars")
-    if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars < 1:
-        max_chars = DEFAULT_MAX_CHARS
     prefix = block.get("query_prefix")
-    return EmbedSettings(url=url, model=model.strip() if isinstance(model, str) else "", max_chars=max_chars,
+    return EmbedSettings(url=url, model=model.strip() if isinstance(model, str) else "",
                          query_prefix=prefix if isinstance(prefix, str) else "")
 
 
-def entry_text(summary: str, ids: Iterable[str], text: str, max_chars: int) -> str:
+def entry_text(summary: str, ids: Iterable[str], text: str, max_chars: int = MAX_CHARS) -> str:
     """What is embedded for one entry: summary, ids, then the head and the tail of the text, cut by characters."""
     body = text if len(text) <= HEAD_CHARS + TAIL_CHARS else f"{text[:HEAD_CHARS]}\n{text[-TAIL_CHARS:]}"
     parts = [summary.strip() if isinstance(summary, str) else "", " ".join(str(value) for value in ids), body]
     return "\n".join(part for part in parts if part)[:max(1, int(max_chars))]
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 def _request(settings: EmbedSettings, text: str, timeout: float) -> list[Any]:
@@ -98,7 +105,9 @@ def _request(settings: EmbedSettings, text: str, timeout: float) -> list[Any]:
     request = urllib.request.Request(f"{settings.url.rstrip('/')}/v1/embeddings", data=payload, method="POST",
                                      headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # the scheme was checked above
+        # The scheme was checked above. A redirect is not followed: the opener's handler refuses it, so a
+        # 3xx comes back as an HTTPError and the text is sent to the configured address only.
+        with _OPENER.open(request, timeout=timeout) as response:
             raw = response.read(_MAX_RESPONSE_BYTES)
     except urllib.error.HTTPError as exc:
         detail = ""
@@ -136,7 +145,7 @@ def embed_text(settings: EmbedSettings, text: str, timeout: float) -> bytes:
     """One normalised float32 vector for *text*; one retry with the text halved when it is too large."""
     if not settings.enabled:
         raise EmbedError("no embedding model is configured (ctxpkg.embed.model)")
-    text = text[:max(1, int(settings.max_chars))]
+    text = text[:MAX_CHARS]
     try:
         vector = _request(settings, text, timeout)
     except _TooLarge:
@@ -152,18 +161,24 @@ def stored_length(connection: sqlite3.Connection, model: str) -> int | None:
 
 
 def embed_missing(base: Path | str, settings: EmbedSettings, *, limit: int = MISSING_LIMIT,
-                  timeout: float = MISSING_TIMEOUT_SECONDS, now: float | None = None) -> dict[str, Any]:
+                  timeout: float = MISSING_TIMEOUT_SECONDS, now: float | None = None,
+                  budget: float = MISSING_BUDGET_SECONDS) -> dict[str, Any]:
     """Embed live rows that have no vector from the configured model; never raises.
 
     Answers ``{"status": "off"|"absent", "embedded": 0}`` when there is nothing to call, else
     ``{"status": "ok", "embedded": n, "failed": bool}`` with ``error`` beside a failure. No database
     transaction is held across a request.
+
+    *budget* seconds bound all the requests of the call together: the deadline is checked before each
+    request, and a request gets no longer than what is left of it. A call that ran out answers
+    ``"budget_spent": True`` (not a failure); the rows it left are taken by the next call.
     """
     if not settings.enabled:
         return {"status": "off", "embedded": 0}
     if not _index.index_path(base).exists():
         return {"status": "absent", "embedded": 0}
     embedded = 0
+    deadline = time.monotonic() + max(0.0, float(budget))
     try:
         moment = time.time() if now is None else float(now)
         with closing(_index.connect(base)) as connection:
@@ -182,15 +197,20 @@ def embed_missing(base: Path | str, settings: EmbedSettings, *, limit: int = MIS
                 ids = json.loads(ids_json or "[]")
             except ValueError:
                 ids = []
-            text = entry_text(summary or "", ids if isinstance(ids, list) else [], body, settings.max_chars)
+            text = entry_text(summary or "", ids if isinstance(ids, list) else [], body)
             if not text:
                 continue
+            left = deadline - time.monotonic()
+            if left <= 0.0:
+                return {"status": "ok", "embedded": embedded, "failed": False, "budget_spent": True}
             try:
-                vector = embed_text(settings, text, timeout)
+                vector = embed_text(settings, text, min(float(timeout), left))
                 if length is not None and len(vector) != length:
                     raise EmbedError(f"vector length {len(vector) // 4} differs from the stored {length // 4}")
             except EmbedError as exc:
                 logger.debug("ctxpkg embedding failed for %s/%s: %s", lineage, ref, exc)
+                if time.monotonic() >= deadline:  # the request was cut by the budget, not refused
+                    return {"status": "ok", "embedded": embedded, "failed": False, "budget_spent": True}
                 return {"status": "ok", "embedded": embedded, "failed": True, "error": str(exc)}
             length = len(vector)
             with closing(_index.connect(base)) as connection:

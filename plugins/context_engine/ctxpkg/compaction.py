@@ -356,7 +356,8 @@ class CtxpkgCompactionMixin:
         return float(view_module.now_epoch())
 
     def _embed_missing(self, store: EpisodeStore, settings: CtxpkgSettings) -> None:
-        """Give the rows that have no vector one (``embed.py``: at most 20, 5 s each, stops at a failure)."""
+        """Give the rows that have no vector one (``embed.py``: at most 20, 5 s each and 5 s in all, stops at
+        a failure; what is left is taken by the next compaction)."""
         try:
             from . import embed as _embed
 

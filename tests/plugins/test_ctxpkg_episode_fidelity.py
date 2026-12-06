@@ -3,7 +3,7 @@
 An episode file is rendered from the un-pruned rows of the compacted span, so a tool result is stored in full
 and ``recall`` gives it back; the summariser still reads the shortened rendering, so its input does not grow.
 What is stored passes the host's strict redaction for text that outlives a compaction, and the embedding input
-is still cut to ``ctxpkg.embed.max_chars``.
+is still cut to ``embed.MAX_CHARS`` (8,000; a constant since the review of steps 6 to 8).
 """
 
 from __future__ import annotations
@@ -268,18 +268,18 @@ def test_the_embedding_input_of_a_whole_episode_still_respects_max_chars(llm, tm
     sent: list[str] = []
     monkeypatch.setattr(embed_module, "_request", lambda settings, text, timeout: sent.append(text) or [1.0, 0.0])
     monkeypatch.setattr(config_module, "load_config_readonly", lambda: {"ctxpkg": {"embed": {
-        "url": "http://127.0.0.1:9", "model": "fake-embed", "max_chars": 2_500}}})
+        "url": "http://127.0.0.1:9", "model": "fake-embed"}}})
 
     engine.compress(_transcript([body]), current_tokens=150_000, force=True)
 
     files = _files(engine)
     assert max(len(text) for text in files.values()) > BIG
     assert len(sent) == len(files)
-    assert max(len(text) for text in sent) <= 2_500
+    assert max(len(text) for text in sent) <= 3_000 + 1_000 + 1_000 < embed_module.MAX_CHARS == 8_000
     # with the default cap the head and the tail of the stored text are what is sent, never the middle
     whole = next(text for text in files.values() if body in text)
-    default = embed_module.entry_text("summary", ["id"], whole, embed_module.DEFAULT_MAX_CHARS)
-    assert len(default) <= 3_000 + 1_000 + len("summary\nid\n") + 1 <= embed_module.DEFAULT_MAX_CHARS
+    default = embed_module.entry_text("summary", ["id"], whole, embed_module.MAX_CHARS)
+    assert len(default) <= 3_000 + 1_000 + len("summary\nid\n") + 1 <= embed_module.MAX_CHARS
     assert "alpha line 00500" not in default and default.rstrip().endswith("answer 3: the build passed")
 
 

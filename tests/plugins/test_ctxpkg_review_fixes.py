@@ -260,6 +260,15 @@ def test_a_store_that_saw_the_index_locked_gets_no_sweep_and_no_embedding_in_tha
     engine._sweep_store(locked)
     assert calls == []
 
+    # The engine remembers the lock for 60 seconds (review of steps 6 to 8): the next store object it
+    # resolves is still held off, and one whose memory has ended is not.
+    again = engine.store
+    assert again is not locked and again._index_locked is True
+    engine._embed_missing(again, settings)
+    engine._sweep_store(again)
+    assert calls == []
+
+    again._index_locked = False
     free = engine.store
     engine._embed_missing(free, settings)
     engine._sweep_store(free)

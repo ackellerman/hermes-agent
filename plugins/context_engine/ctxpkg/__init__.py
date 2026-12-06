@@ -30,7 +30,7 @@ from agent.context_compressor import ContextCompressor, _PRUNE_MIN_CHARS
 
 from .compaction import DEFAULT_OFFLOAD_TOKENS, VIEW_STRUCTURED, CtxpkgCompactionMixin, load_settings
 from .episodes import message_text
-from .store import RECALL_REF_RE, EpisodeStore
+from .store import INDEX_LOCK_MEMORY_SECONDS, RECALL_REF_RE, EpisodeStore
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +51,12 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
     # before any session start named a platform. Only False changes anything: such a session takes the
     # built-in paths and writes nothing to the store. An engine no host ever started keeps the episode path.
     _scope_interactive: bool | None = None
+    # True once the host bound this engine to no session (a detached fork, ``bind_session_state``).
+    _detached = False
+    # The host's ``compression.micro_compact`` as the last session start found it, to give back to a fork.
+    _host_micro_compact: bool | None = None
+    # True while this engine holds ``_micro_compact_enabled`` at False over the host's value.
+    _micro_held = False
     # Depth of the warm-figure wrappers now open (``_warm_figure``): while above 0 the ``threshold_tokens``
     # getter answers the warm figure instead of the reported level.
     _warm_depth = 0
@@ -178,14 +184,22 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
     def _machine_paced(self) -> bool:
         return self._scope_interactive is False
 
-    def _read_scope(self, platform: Any) -> None:
-        """Take the scope from the platform ``on_session_start`` names; no platform keeps the previous one."""
+    def _read_scope(self, platform: Any, session_id: Any = None) -> None:
+        """Take the scope from the platform ``on_session_start`` names; no platform keeps the previous one.
+
+        Two agents carry an interactive platform and are machine-paced (``scope.py``): a ``/bg`` agent, known
+        by its session id, and a detached fork, known by its bind to no session.
+        """
+        if self._detached:
+            self._scope_interactive = False  # a fork bound to no session: machine-paced whatever its platform
+            return
         if not isinstance(platform, str) or not platform.strip():
             return  # the host drops an empty value: a rotation's start names no platform
         try:
             from . import scope as scope_module
 
-            self._scope_interactive = bool(scope_module.interactive(platform))
+            self._scope_interactive = bool(scope_module.interactive(platform)) and not (
+                scope_module.background_session(session_id))
         except Exception:
             logger.debug("ctxpkg scope unreadable for platform %r; keeping %r", platform, self._scope_interactive,
                          exc_info=True)
@@ -195,6 +209,9 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
         """The episode store for this engine's session (resolved per call; cheap and rotation-stable)."""
         store = EpisodeStore.for_session(self._session_id, self._session_db)
         store.expire_days = getattr(getattr(self, "_view_settings", None), "expire_days", None)
+        # One memory of a locked index for every store this engine resolves (60 s, ``store.py``): the
+        # compactions and session starts that follow one that waited do not wait again.
+        store._lock_memory = self.__dict__.setdefault("_index_lock_memory", {"until": 0.0})
         return store
 
     # ── the structured view (``ctxpkg.view: structured``) ───────────────────
@@ -442,17 +459,44 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
         ``_micro_compact_enabled`` from ``compression.micro_compact`` before this call, and every gate reads
         the attribute. A machine-paced session keeps the host's value.
         """
-        self._read_scope(kwargs.get("platform"))
+        if session_id:
+            self._detached = False  # a start on a real session ends a fork's detachment
+        self._read_scope(kwargs.get("platform"), session_id)
         # The tail budget derives from ``threshold_tokens``, which the scope has just changed.
         self._tail_token_budget = None
         super().on_session_start(session_id, **kwargs)
+        if not self._micro_held:
+            self._host_micro_compact = getattr(self, "_micro_compact_enabled", None)
         if self._scope_interactive is True:
             self._micro_compact_enabled = False
+            self._micro_held = True
         self._rough_tokens = 0
         self._view_tool_ids = None
         self._view_anchor_registered = False
         self._view_off_logged = False
         self._view_recent = ""
+
+    def bind_session_state(self, session_db: Any = None, session_id: str = "", **kwargs: Any) -> None:
+        """Bind the session; a bind to NO session marks a detached fork, which is machine-paced.
+
+        ``build_cache_parity_fork`` (background review, ``/refine``, ``/btw``, a plugin's side fork) builds
+        its agent on the parent's platform and session id, so ``on_session_start`` reads it as interactive,
+        and then calls ``bind_session_state(session_db=None, session_id="")``. From that call on the fork
+        takes the built-in path at the host's own levels, writes nothing to the store and gets the host's
+        micro-compaction setting back. No ordinary agent is bound to an empty session id.
+        """
+        super().bind_session_state(session_db, session_id, **kwargs)
+        if session_id:
+            self._detached = False
+            return
+        if self._scope_interactive is None:
+            return  # no session was ever started on this engine: nothing to tell a fork from
+        self._detached = True
+        if self._micro_held and self._host_micro_compact is not None:
+            self._micro_compact_enabled = self._host_micro_compact
+        self._micro_held = False
+        self._scope_interactive = False
+        self._tail_token_budget = None
 
     def on_session_reset(self) -> None:
         super().on_session_reset()
@@ -476,7 +520,9 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
             return self._context_search(args)
         if name == "context_mark":
             return self._context_mark(args)
-        return json.dumps({"error": f"Unknown context engine tool: {name}"})
+        from . import tools as tools_module
+
+        return json.dumps({"error": f"Unknown context engine tool: {tools_module.shown(name)}"})
 
     def _expire_days(self) -> float | None:
         return getattr(getattr(self, "_view_settings", None), "expire_days", None)
@@ -494,7 +540,7 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
                                                   extend=not self._machine_paced()))
         except OSError as exc:
             logger.debug("ctxpkg recall of %s failed", ref, exc_info=True)
-            return json.dumps({"error": f"could not read {ref}: {exc}"})
+            return json.dumps({"error": f"could not read {tools_module.shown(ref)}: {type(exc).__name__}"})
 
     def _context_search(self, args: dict[str, Any]) -> str:
         from . import tools as tools_module

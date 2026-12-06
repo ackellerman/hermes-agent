@@ -25,6 +25,8 @@ SEARCH_DEFAULT_LIMIT = 5
 SEARCH_MAX_LIMIT = 10
 SUMMARY_CHARS = 200
 # ep-NNNN, or one plain path component and a slash before it. ``[0-9]``: ``\\d`` also matches non-ASCII digits.
+# An error never echoes more of its input than this many characters.
+ECHO_CHARS = 200
 _REF_RE = re.compile(r"(?:([A-Za-z0-9_.-]+)/)?(ep-[0-9]{4})")
 
 SCHEMAS: list[dict[str, Any]] = [
@@ -110,9 +112,19 @@ def life_text(expires_at: Any, flagged: Any) -> str:
     return f"flagged, {tail}" if flagged else tail
 
 
+def shown(value: Any) -> Any:
+    """*value* as an error may echo it: a string cut to ``ECHO_CHARS``, anything else as its cut ``repr``."""
+    if isinstance(value, str):
+        return value if len(value) <= ECHO_CHARS else value[:ECHO_CHARS] + "..."
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    text = repr(value)
+    return text if len(text) <= ECHO_CHARS else text[:ECHO_CHARS] + "..."
+
+
 def bad_ref(ref: Any) -> dict[str, Any]:
     return {"error": "ref must be 'ep-' and four digits, or '<lineage>/ep-' and four digits as context_search "
-                     f"returns it, got {ref!r}"}
+                     f"returns it, got {shown(ref)!r}"}
 
 
 def _expired(name: Any, expires_at: Any) -> dict[str, Any]:
@@ -176,6 +188,7 @@ def recall(store: EpisodeStore, args: dict[str, Any], *, now: float, expire_days
     if parsed is None:
         return bad_ref(name)
     lineage, ref = parsed
+    name = shown(name)
     raw_part = args.get("part")
     try:
         # An absent part is 1; an explicit 0 is not silently promoted, it is out of the 1-based range.
@@ -232,6 +245,7 @@ def context_mark(store: EpisodeStore, args: dict[str, Any], *, now: float, expir
     if parsed is None:
         return bad_ref(name)
     lineage, ref = parsed
+    name = shown(name)
     level = args.get("level")
     if level not in _life.LEVELS:
         return {"error": f"level must be one of {', '.join(_life.LEVELS)}"}

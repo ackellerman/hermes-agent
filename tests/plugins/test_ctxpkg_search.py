@@ -230,14 +230,14 @@ def test_the_settings_default_to_the_plans_url_and_to_no_model(monkeypatch):
     monkeypatch.setattr(config_module, "load_config_readonly", lambda: {"ctxpkg": {"embed": {
         "url": "http://127.0.0.1:9/", "model": "some-model", "max_chars": 1234, "query_prefix": "Query: "}}})
     settings = load_settings().embed
-    assert (settings.url, settings.model, settings.max_chars, settings.query_prefix, settings.enabled) == (
-        "http://127.0.0.1:9", "some-model", 1234, "Query: ", True)
+    assert (settings.url, settings.model, settings.query_prefix, settings.enabled) == (
+        "http://127.0.0.1:9", "some-model", "Query: ", True)
+    assert not hasattr(settings, "max_chars") and embed.MAX_CHARS == 8_000  # a constant, not a setting
 
     monkeypatch.setattr(config_module, "load_config_readonly", lambda: {"ctxpkg": {"embed": {
         "url": "file:///etc/passwd", "model": 7, "max_chars": "many"}}})
     settings = load_settings().embed
-    assert (settings.url, settings.model, settings.max_chars, settings.enabled) == (
-        "http://127.0.0.1:8083", "", embed.DEFAULT_MAX_CHARS, False)
+    assert (settings.url, settings.model, settings.enabled) == ("http://127.0.0.1:8083", "", False)
 
 
 # ── what is embedded ─────────────────────────────────────────────────────────
@@ -248,7 +248,7 @@ def test_an_entry_is_embedded_from_its_summary_ids_head_and_tail(tmp_path, monke
     body = "HEAD" + "h" * 2996 + "M" * 5000 + "t" * 996 + "TAIL"
     store.write_episode(body, turn_first=1, turn_last=1, summary="the summary line", ids=["/srv/app.py", "abc1234"])
 
-    assert embed.embed_missing(_base(tmp_path), _settings(fake, max_chars=100_000))["embedded"] == 1
+    assert embed.embed_missing(_base(tmp_path), _settings(fake))["embedded"] == 1
 
     (sent,) = fake.texts()
     assert sent.startswith("the summary line\n/srv/app.py abc1234\nHEAD")
@@ -276,7 +276,7 @@ def test_an_input_too_large_is_retried_once_with_the_text_halved(tmp_path, monke
     store.write_episode("tractor " + "t" * 9000, turn_first=2, turn_last=2)
     fake.too_large_over = 1000
     fake.requests.clear()
-    result = embed.embed_missing(_base(tmp_path), _settings(fake, max_chars=100_000))
+    result = embed.embed_missing(_base(tmp_path), _settings(fake))
     assert (result["embedded"], result["failed"]) == (0, True)
     assert len(fake.requests) == 2
     assert _vectors(tmp_path)[1][1:] == (None, None)

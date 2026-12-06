@@ -108,6 +108,14 @@ def split_parts(text: str, limit: int = MAX_PART_CHARS) -> list[str]:
         parts.append("".join(current))
     return parts or [""]
 
+# How long a locked ``index.db`` is remembered: for this long no index write, sweep or embedding pass waits
+# for it again.
+INDEX_LOCK_MEMORY_SECONDS = 60.0
+
+
+def _monotonic() -> float:
+    return time.monotonic()
+
 
 class EpisodeStore:
     """The on-disk episode store for one compression lineage."""
@@ -116,9 +124,22 @@ class EpisodeStore:
         self.root = Path(root)
         # ``ctxpkg.expire_days`` for the entries this store indexes; None is the index's default (30).
         self.expire_days: float | None = None
-        # Set by the first index write that ran into a locked database: the rest of this store object's
-        # writes (one compaction resolves one store) skip the index instead of waiting the timeout again.
-        self._index_locked = False
+        # When an index write last ran into a locked database (``{"until": monotonic seconds}``). While it
+        # holds, writes skip the index instead of waiting the timeout again. The engine hands every store
+        # it resolves the same dict, so the memory outlives one store object; a store alone keeps its own.
+        self._lock_memory: dict[str, float] = {"until": 0.0}
+
+    @property
+    def _index_locked(self) -> bool:
+        return self._lock_memory.get("until", 0.0) > _monotonic()
+
+    @_index_locked.setter
+    def _index_locked(self, value: bool) -> None:
+        self._lock_memory["until"] = _monotonic() + INDEX_LOCK_MEMORY_SECONDS if value else 0.0
+
+    def _note_index_locked(self) -> None:
+        """Remember for ``INDEX_LOCK_MEMORY_SECONDS`` that the index was locked."""
+        self._index_locked = True
 
     @classmethod
     def for_session(cls, session_id: str | None, session_db: Any = None) -> EpisodeStore:
@@ -239,14 +260,14 @@ class EpisodeStore:
         ``index.add_entry`` already swallows and logs its own errors; the guard here also covers a failing
         import, so writing an episode never depends on the index.
 
-        A locked database costs its busy timeout once per store object: that write logs one WARNING and the
-        later ones are skipped (DEBUG). Their rows are missing until a reindex; the episode files are whole.
+        A locked database costs its busy timeout once in ``INDEX_LOCK_MEMORY_SECONDS``: that write logs one
+        WARNING and the later ones are skipped (DEBUG). Their rows are missing until a reindex; the episode files are whole.
         """
         try:
             from . import index as _index
 
             if self._index_locked:
-                _logger.debug("ctxpkg index skipped for %s/%s: it was locked earlier in this call",
+                _logger.debug("ctxpkg index skipped for %s/%s: it was locked a moment ago",
                               self.root.name, row.get("ref"))
                 return
             outcome: dict[str, Any] = {}
@@ -254,10 +275,10 @@ class EpisodeStore:
                              created_at=row["created_at"], expire_days=self.expire_days,
                              summary=row["summary"], ids=row["ids"], outcome=outcome)
             if outcome.get("status") == "locked":
-                self._index_locked = True
+                self._note_index_locked()
                 _logger.warning(
                     "ctxpkg index.db is locked: %s/%s was written but not indexed, and the index is skipped "
-                    "for the rest of this compaction", self.root.name, row.get("ref"))
+                    "for the next %d seconds", self.root.name, row.get("ref"), int(INDEX_LOCK_MEMORY_SECONDS))
         except Exception:
             _logger.debug("ctxpkg index hook failed for %s/%s", self.root.name, row.get("ref"), exc_info=True)
 
