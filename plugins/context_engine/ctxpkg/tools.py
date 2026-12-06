@@ -180,6 +180,9 @@ def recall(store: EpisodeStore, args: dict[str, Any], *, now: float, expire_days
            session_id: str | None, extend: bool = True) -> dict[str, Any]:
     """One part of an episode's text, with the entry's new life: a recall extends it.
 
+    Reading the parts of one entry is ONE recall: only a call for part 1 counts and extends the life. A call
+    for a later part returns its text and the current life and writes nothing.
+
     With *extend* false (a machine-paced session) the text and the current life come back and nothing is
     written: no recall is counted, no expiry moves, no warmth is renewed.
     """
@@ -214,6 +217,7 @@ def recall(store: EpisodeStore, args: dict[str, Any], *, now: float, expire_days
     parts = split_parts(text, MAX_PART_CHARS)
     if part > len(parts):
         return {"error": f"{name} has {len(parts)} part(s), not {part}", "ref": name, "parts": len(parts)}
+    extend = extend and part == 1
     if extend:
         outcome = _life.recall(base, owner, ref, now=now, expire_days=expire_days, session_id=session_id)
     else:

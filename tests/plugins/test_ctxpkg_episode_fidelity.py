@@ -116,7 +116,11 @@ def _transcript(bodies):
 
 
 def _files(engine):
-    return {path.stem: path.read_text(encoding="utf-8") for path in sorted(engine.store.root.glob("ep-*.md"))}
+    """The episode files of the compaction. The ``tool`` entries beside them are the originals of results the
+    compaction's prune shortened OUTSIDE its window (the final review's F1), not episodes."""
+    kinds = {row["ref"]: row.get("kind", "turn") for row in engine.store.index()}
+    return {path.stem: path.read_text(encoding="utf-8") for path in sorted(engine.store.root.glob("ep-*.md"))
+            if kinds.get(path.stem, "turn") == "turn"}
 
 
 def _old_prompt(transcript, tmp_path, monkeypatch):
@@ -195,7 +199,7 @@ def test_five_50000_character_results_in_one_turn_give_the_same_episodes_to_the_
     prompt = llm.summary_prompt()
     in_prompt = [line[4:].strip() for line in prompt.splitlines() if line.startswith("### ep-")]
     assert in_prompt == sorted(files), "the summariser was shown other episodes than the files hold"
-    rows = engine.store.index()
+    rows = [row for row in engine.store.index() if row.get("kind", "turn") == "turn"]
     assert [row["ref"] for row in rows] == in_prompt
     assert all(row["chars"] == len(files[row["ref"]]) for row in rows)
     # one turn, split at tool-call starts because whole it renders over max_episode_chars: its parts share
@@ -222,7 +226,8 @@ def test_a_small_result_and_plain_text_are_stored_as_before(llm, tmp_path, monke
     engine.compress(list(transcript), current_tokens=150_000, force=True)
 
     files = _files(engine)
-    assert files and all("y" * 300 in text for text in files.values())
+    turns = [text for text in files.values() if text.startswith("user: ")]     # all but the leading episode
+    assert len(turns) == len(files) - 1 and all("y" * 300 in text for text in turns)
     assert not [text for text in files.values() if "[terminal] ran `check" in text]
     # the host's prune leaves a result this small alone, so the summariser reads it whole too, as before
     assert "y" * 300 in llm.summary_prompt()
@@ -274,7 +279,7 @@ def test_the_embedding_input_of_a_whole_episode_still_respects_max_chars(llm, tm
 
     files = _files(engine)
     assert max(len(text) for text in files.values()) > BIG
-    assert len(sent) == len(files)
+    assert len(sent) == len(engine.store.index()) >= len(files), "every entry is embedded, tool copies too"
     assert max(len(text) for text in sent) <= 3_000 + 1_000 + 1_000 < embed_module.MAX_CHARS == 8_000
     # with the default cap the head and the tail of the stored text are what is sent, never the middle
     whole = next(text for text in files.values() if body in text)

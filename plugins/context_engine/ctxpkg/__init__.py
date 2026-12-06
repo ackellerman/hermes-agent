@@ -130,6 +130,16 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
     def _offload_tokens(self) -> int:
         return int(getattr(getattr(self, "_view_settings", None), "offload_tokens", DEFAULT_OFFLOAD_TOKENS))
 
+    def _levels_on(self) -> bool:
+        """Whether this engine's own levels and offload behaviours apply: an interactive session of a seat
+        whose view is ``off``.
+
+        A seat on ``ctxpkg.view: structured`` keeps the host's trigger and reported level exactly, and none
+        of these start for it: the 200,000 warm cap, the reported ``2 x offload_tokens``, the hold on
+        micro-compaction, the cold pass's tool copies, the net. It gets them with ``view: off``.
+        """
+        return self._scope_interactive is True and not self._view_is_structured()
+
     def _warm_threshold(self) -> int:
         """The warm figure: the level this engine compacts from on a warm cache."""
         return min(self._host_threshold(), WARM_CAP)
@@ -142,13 +152,14 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
         compacts an idle chat from half of this figure, so the cold offload starts at ``offload_tokens``.
         Inside ``update_from_response`` and ``should_compress_info`` it is the warm figure, so the anti-thrash
         verdict and the engine's own trigger are judged at ``min(host trigger, WARM_CAP)``. In any other
-        session, and before ``on_session_start`` named the scope, it is the host's value.
+        session, before ``on_session_start`` named the scope, and on a seat whose view is ``structured``,
+        it is the host's value.
 
         A property, because the host re-derives and re-assigns the value (``update_model``, the cap, the aux
         ceiling): a number set once would not hold.
         """
         host = self._host_threshold()
-        if self._scope_interactive is not True:
+        if not self._levels_on():
             return host
         if self._warm_depth > 0:
             return min(host, WARM_CAP)
@@ -365,7 +376,11 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
         A machine-paced session gets the built-in compaction and nothing else: no episode, no index row.
         Once the structured view latched it is the built-in too, and the raw estimate resets after it.
         Otherwise the episode path runs; when it raises, or cuts nothing at or over the warm cap, the
-        built-in runs on the same input and one ``native_fallback`` event is written.
+        built-in runs on the same input and one ``native_fallback`` event is written. A seat whose view
+        is ``structured`` has no net: its episode path answers or raises as it did before the net.
+
+        The store's sweep runs after a compaction of an interactive session (the episode path runs it
+        itself): the scope is final here, which it is not at ``on_session_start``.
         """
         if self._machine_paced():
             return ContextCompressor.compress(self, messages, current_tokens, focus_topic, force,
@@ -374,7 +389,11 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
             result = ContextCompressor.compress(self, messages, current_tokens, focus_topic, force,
                                                 memory_context, bypass_cooldown)
             self._rough_tokens = 0
+            self._sweep_store()
             return result
+        if self._view_is_structured():
+            return super().compress(messages, current_tokens, focus_topic, force, memory_context,
+                                    bypass_cooldown)
         try:
             result = super().compress(messages, current_tokens, focus_topic, force, memory_context,
                                       bypass_cooldown)
@@ -442,7 +461,8 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
 
         On a cold cache an interactive session runs the inherited prune with a 2,000-character floor
         (``COLD_PRUNE_MIN_RESULT_CHARS``; the host's own floor is put back in ``finally``) and then copies
-        every original that prune shortened into the store as a ``tool`` entry (``offload.py``). What the
+        every original that prune shortened into the store as a ``tool`` entry (``offload.py``), gives the
+        entries without a vector one, and runs the store's sweep. What the
         host returned is returned unchanged: the stubs and their ``cache/pruned`` pointers are the host's.
         A warm prune is not copied: its originals stay in ``cache/pruned`` only.
         """
@@ -451,6 +471,8 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
                                                              cold_cache=cold_cache, turn_start=turn_start)
         if self._view_is_structured():
             self._record_offload_declined(cold_cache)
+            if cold_cache:
+                self._sweep_store()
             return messages, 0
         if not cold_cache:
             return super().prune_tool_results_only(messages, current_tokens, cold_cache=cold_cache,
@@ -467,7 +489,17 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
                 copy_pruned_originals(self.store, messages, pruned)
             except Exception:  # the copy is an extra: the committed prune stands whatever the store does
                 logger.debug("ctxpkg tool copy failed", exc_info=True)
+        self._after_cold_pass()
         return pruned, count
+
+    def _after_cold_pass(self) -> None:
+        """Give the entries that have no vector one (``embed.embed_missing``: at most 20 rows and 5 seconds of
+        wall clock), then run the store's sweep. Both are extras: neither can cost the prune."""
+        try:
+            self._embed_missing(self.store, load_settings())
+        except Exception:
+            logger.debug("ctxpkg embedding after the cold pass failed", exc_info=True)
+        self._sweep_store()
 
     def _view_is_structured(self) -> bool:
         """Whether this seat's configured view is the structured one (the setting, not this request's luck)."""
@@ -487,9 +519,9 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
             logger.debug("ctxpkg offload-declined row failed", exc_info=True)
 
     def on_session_start(self, session_id: str, **kwargs: Any) -> None:
-        """Decide the scope first (the sweep in ``super()`` reads it), then bind the session.
+        """Decide the scope first, then bind the session. Nothing is swept and nothing is written here.
 
-        In an interactive session the host's micro-compaction is held off: the host set
+        In an interactive session of a ``view: off`` seat the host's micro-compaction is held off: the host set
         ``_micro_compact_enabled`` from ``compression.micro_compact`` before this call, and every gate reads
         the attribute. A machine-paced session keeps the host's value.
         """
@@ -503,7 +535,7 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
         super().on_session_start(session_id, **kwargs)
         if not self._micro_held:
             self._host_micro_compact = getattr(self, "_micro_compact_enabled", None)
-        if self._scope_interactive is True:
+        if self._levels_on():
             self._micro_compact_enabled = False
             self._micro_held = True
         self._rough_tokens = 0
@@ -624,6 +656,8 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
             except (TypeError, ValueError):
                 payload = {}
             status = "ok" if isinstance(payload, dict) and "text" in payload else "error"
+            if status == "ok" and payload.get("part") != 1:
+                return  # reading the parts of one entry is one recall: only part 1 is recorded
             store = self.store
             row = view_module.recall_row(view_module.ViewState.load(store), ref, status,
                                          view_module.now_epoch())

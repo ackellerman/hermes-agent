@@ -1,12 +1,14 @@
 """The ``ctxpkg`` sweep: the only code in the plugin that deletes store files.
 
-At most once in 24 hours per seat (``meta.last_sweep_at``), from ``on_session_start`` and after an offload:
+At most once in 24 hours per seat (``meta.last_sweep_at``), after a compaction and after the cold pass of an
+interactive session, never at a session start (a fork is not yet known as one there):
 
 * for each expired entry (``expires_at`` at or before ``now``; a permanent entry has none), oldest first and
   at most ``MAX_ROWS`` a run: unlink ``<base>/<lineage>/<ref>.md``, delete the full-text row and the entry
   row, and write one ``expire`` event whose detail names the lineage, the ref and the expiry (never text).
 
-It removes episode files and index rows and nothing else. A lineage directory stays, with its ``index.jsonl``
+It removes episode files and index rows and nothing else. A lineage directory stays when its last episode
+has expired, with its ``index.jsonl``
 (the ref numbers already handed out: an old reference block must never come to name new content),
 ``blocks.jsonl`` and ``warm.json``, however long the lineage has been idle; no directory is ever removed.
 

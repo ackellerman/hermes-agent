@@ -1,8 +1,8 @@
 """The ``ctxpkg`` sweep: the only code that deletes store files (context store, step 5).
 
-At most once in 24 hours, at session start and after an offload: an expired entry's episode file, its entry
-row and its full-text row are removed and one ``expire`` event is written. A lineage directory goes when its
-last episode has expired. A row whose path resolves outside ``<home>/ctxpkg/`` is refused and nothing is
+At most once in 24 hours, after a compaction or a cold pass: an expired entry's episode file, its entry
+row and its full-text row are removed and one ``expire`` event is written. A lineage directory stays when its
+last episode has expired (its ref numbers are never handed out again). A row whose path resolves outside ``<home>/ctxpkg/`` is refused and nothing is
 deleted. A permanent entry is never swept. The clock is injected: every call takes ``now``.
 
 The assertions read the database with plain ``sqlite3``.
@@ -358,13 +358,18 @@ def _engine(tmp_path, monkeypatch, lineage=LINEAGE_B):
     return engine
 
 
-def test_session_start_sweeps(tmp_path, monkeypatch):
+def test_a_session_start_does_not_sweep_and_the_cold_pass_after_it_does(tmp_path, monkeypatch):
+    """A fork is started like its parent and only detached afterwards, so nothing is swept at a start (the
+    final review's F2); the cold pass and the compaction of the session run the sweep."""
     store = _store(tmp_path, monkeypatch)
     ref = _write(store, "oneword")
     engine = _engine(tmp_path, monkeypatch)
     engine.store_clock = lambda: day(31)
 
-    engine.on_session_start(LINEAGE_B)
+    engine.on_session_start(LINEAGE_B, platform="discord")
+    assert (store.root / f"{ref}.md").exists() and _expire_events(tmp_path) == []
+
+    engine.prune_tool_results_only(_transcript(3), cold_cache=True)
 
     assert not (store.root / f"{ref}.md").exists()
     assert _rows(tmp_path) == []
@@ -373,6 +378,7 @@ def test_session_start_sweeps(tmp_path, monkeypatch):
 
 
 def test_a_sweep_that_raises_never_fails_session_start(tmp_path, monkeypatch):
+    """Nor the cold pass, which is where the sweep now runs."""
     sweep = _sweep()
     store = _store(tmp_path, monkeypatch)
     _write(store, "oneword")
@@ -384,6 +390,8 @@ def test_a_sweep_that_raises_never_fails_session_start(tmp_path, monkeypatch):
     monkeypatch.setattr(sweep, "sweep", boom)
 
     engine.on_session_start(LINEAGE_B)
+    rows = _transcript(3)
+    assert engine.prune_tool_results_only(rows, cold_cache=True)[1] == 0
 
 
 def _msg(role, text=None, tool_calls=None, tool_call_id=None):

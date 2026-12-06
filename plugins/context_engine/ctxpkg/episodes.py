@@ -221,6 +221,20 @@ def segment(messages: Iterable[dict[str, Any]], max_chars: int = DEFAULT_MAX_EPI
     return episodes
 
 
+def leading_episodes(messages: Iterable[dict[str, Any]], max_chars: int = DEFAULT_MAX_EPISODE_CHARS,
+                     turn: int = 0) -> list[Episode]:
+    """The rows of a window that come before its first user row, as episodes of turn *turn*.
+
+    They are the rest of a turn whose opening is not in the window: it is in the protected head, or an
+    earlier compaction stored it and kept these rows in its tail. One episode, split like any turn over
+    *max_chars*; none when nothing is left after the engine's own rows are dropped.
+    """
+    prepared = _prepare(messages)
+    if not prepared:
+        return []
+    return [Episode(messages=part, turn_first=turn, turn_last=turn) for part in _split_turn(prepared, max_chars)]
+
+
 def extract_ids(text: str) -> list[str]:
     """Ids, verdicts and paths in first-seen order, deduplicated, capped at ``MAX_IDS``."""
     seen: set[str] = set()

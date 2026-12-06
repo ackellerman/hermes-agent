@@ -56,10 +56,7 @@ def _now(now: float | None) -> float:
 
 
 def _days(expire_days: float | None) -> float:
-    days = _index.EXPIRE_DAYS if expire_days is None else float(expire_days)
-    if not days > 0:
-        raise ValueError(f"expire_days must be positive, got {expire_days!r}")
-    return days * _index.DAY_SECONDS
+    return _index.expire_days_value(expire_days) * _index.DAY_SECONDS
 
 
 def _fetch(connection: sqlite3.Connection, lineage: str, ref: str) -> dict[str, Any] | None:

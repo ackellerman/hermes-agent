@@ -93,6 +93,56 @@ def _known_copies(store: Any) -> tuple[set[str], set[str]]:
     return shas, archives
 
 
+def copy_shortened_rows(store: Any, messages: list[dict[str, Any]], pruned: list[dict[str, Any]],
+                        window: range) -> int:
+    """One ``tool`` entry per tool row OUTSIDE *window* that a compaction's own prune shortened.
+
+    The rows of the window go into episodes whole. A row of the protected head or of the tail stays in the
+    prompt as the prune left it, so its original is copied here, or it would be in no entry and not in the
+    prompt. The stub may name no archive (a compaction's prune need not write one): the row is copied all
+    the same. Left out, as in the cold copy: a duplicate back-reference, a row that is already a stub, a
+    row that is not text, a result this lineage already holds, and the result of a ``recall`` (its text is
+    an entry already). Never raises.
+    """
+    from agent.redact import redact_derived_text
+    from tools.tool_result_storage import has_archive_pointer
+
+    if len(messages) != len(pruned):
+        logger.warning("ctxpkg: the un-pruned rows do not line up with the pruned ones (%d and %d); the "
+                       "originals of shortened rows outside the window are not copied", len(messages), len(pruned))
+        return 0
+    calls = _calls_by_row(messages)
+    written = 0
+    shas, archives = _known_copies(store)
+    for index, (original, replacement) in enumerate(zip(messages, pruned)):
+        try:
+            if (index in window or not isinstance(original, dict) or original.get("role") != "tool"
+                    or not isinstance(replacement, dict) or replacement.get("role") != "tool"
+                    or original.get("tool_call_id") != replacement.get("tool_call_id")):
+                continue
+            body, stub = original.get("content"), replacement.get("content")
+            if not isinstance(body, str) or not isinstance(stub, str) or stub == body or has_archive_pointer(body):
+                continue
+            tool, arguments = calls[index]
+            if stub.startswith(DUPLICATE_STUB_PREFIX) or tool == "recall":
+                continue
+            archive = stub_archive(stub)
+            text = redact_derived_text(body)
+            sha = content_hash(text)
+            if sha in shas or (archive is not None and archive in archives):
+                continue
+            store.write_episode(text, turn_first=0, turn_last=0, ids=extract_ids(text),
+                                summary=summary_line(tool, redact_derived_text(arguments), text),
+                                kind="tool", tool=tool, archive=archive, sha=sha)
+            shas.add(sha)
+            if archive is not None:
+                archives.add(archive)
+            written += 1
+        except Exception:
+            logger.debug("ctxpkg copy of shortened row %d failed; the compaction is unaffected", index, exc_info=True)
+    return written
+
+
 def copy_pruned_originals(store: Any, messages: list[dict[str, Any]], pruned: list[dict[str, Any]]) -> int:
     """Write one ``tool`` entry per tool row of *messages* the prune shortened; returns how many.
 

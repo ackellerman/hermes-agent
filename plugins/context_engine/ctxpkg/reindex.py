@@ -215,7 +215,7 @@ def reindex(base: Path | str, *, apply: bool = False, now: float | None = None,
     """
     root = Path(base)
     moment = time.time() if now is None else float(now)
-    days = _index.EXPIRE_DAYS if expire_days is None else float(expire_days)
+    days = _index.expire_days_value(expire_days)
     report = plan(root)
     failed: list[tuple[str, str]] = list(report["failed"])
     kinds = {"turn": 0, "tool": 0}

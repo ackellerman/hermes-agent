@@ -39,6 +39,7 @@ from .episodes import (
     STATE_NOTE_PREFIX,
     Episode,
     extract_ids,
+    leading_episodes,
     message_text,
     recall_ref,
     redact_line,
@@ -48,6 +49,7 @@ from .episodes import (
 )
 from .embed import EmbedSettings
 from .embed import read_settings as read_embed_settings
+from .offload import copy_shortened_rows
 from .store import EpisodeStore
 
 logger = logging.getLogger(__name__)
@@ -108,7 +110,7 @@ class CtxpkgSettings:
     warm_turns: int = DEFAULT_WARM_TURNS
     max_episode_chars: int = DEFAULT_MAX_EPISODE_CHARS
     summary_max_chars: int = DEFAULT_SUMMARY_MAX_CHARS
-    expire_days: int = DEFAULT_EXPIRE_DAYS
+    expire_days: int | float = DEFAULT_EXPIRE_DAYS
     offload_tokens: int = DEFAULT_OFFLOAD_TOKENS
     embed: EmbedSettings = field(default_factory=EmbedSettings)
     view: str = VIEW_OFF
@@ -127,6 +129,15 @@ def _strict_int(value: Any, minimum: int) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
         return None
     return value
+
+
+def _read_expire_days(raw: Any) -> int | float:
+    """``ctxpkg.expire_days``: a positive number of days; 0, a negative number, NaN or anything else is 30
+    with a WARNING (``index.expire_days_value``)."""
+    from . import index as _index
+
+    days = _index.expire_days_value(raw)
+    return int(days) if days == int(days) else days
 
 
 def _read_view(raw: Any) -> tuple[str, bool]:
@@ -196,7 +207,7 @@ def load_settings() -> CtxpkgSettings:
         warm_turns=_coerce_int(block.get("warm_turns"), DEFAULT_WARM_TURNS, 0),
         max_episode_chars=_coerce_int(block.get("max_episode_chars"), DEFAULT_MAX_EPISODE_CHARS, 1),
         summary_max_chars=_coerce_int(block.get("summary_max_chars"), DEFAULT_SUMMARY_MAX_CHARS, 1),
-        expire_days=_coerce_int(block.get("expire_days"), DEFAULT_EXPIRE_DAYS, 1),
+        expire_days=_read_expire_days(block.get("expire_days")),
         offload_tokens=_coerce_int(block.get("offload_tokens"), DEFAULT_OFFLOAD_TOKENS, 1),
         embed=read_embed_settings(block.get("embed")),
         view=view,
@@ -308,6 +319,9 @@ def mechanical_summary(episode: Episode, tool_names: Iterable[str]) -> str:
         if message.get("role") == "user":
             user_text = message_text(message)
             break
+    if not user_text:
+        # A leading episode (the rest of a turn that opened before the window) has no user row: its first text.
+        user_text = next((text for text in map(message_text, episode.messages) if text.strip()), "")
     head = " ".join(user_text.split())[:160].strip()
     tools = ", ".join(dict.fromkeys(name for name in tool_names if name))
     if tools:
@@ -333,7 +347,12 @@ class CtxpkgCompactionMixin:
     # ── public hooks ────────────────────────────────────────────────────────
 
     def on_session_start(self, session_id: str, **kwargs) -> None:
-        """Bind session state (``super()`` first), then re-register every stored block as a cache anchor."""
+        """Bind session state (``super()`` first), then re-register every stored block as a cache anchor.
+
+        Nothing here writes to the store, and the sweep does not run here: a review or ``/btw`` fork is
+        started on its parent's session id and platform, and is only known as a fork by the bind that
+        follows this call. The sweep runs from ``compress`` and from the cold pass, when the scope is final.
+        """
         super().on_session_start(session_id, **kwargs)
         try:
             from agent.prompt_cache_boundary import register_cache_anchor
@@ -342,7 +361,6 @@ class CtxpkgCompactionMixin:
                 register_cache_anchor(text)
         except Exception:  # an anchor miss costs one cache write, never the session
             logger.debug("ctxpkg anchor re-registration failed", exc_info=True)
-        self._sweep_store()
 
     @staticmethod
     def store_clock() -> float:
@@ -481,8 +499,14 @@ class CtxpkgCompactionMixin:
                 text, turn_first=episode.turn_first, turn_last=episode.turn_last,
                 ids=episode_ids, summary=summary, ref=ref,
             )
+        # A tool result outside the window stays in the prompt as the prune above left it: its original is
+        # copied, or it would be in no entry and not in the prompt.
+        copy_shortened_rows(store, canonical_messages, messages, range(compress_start, compress_end))
 
-        compressed = self._assemble_head(messages, head_end)
+        # The head runs to the window's start: when ``protect_first_n`` ends inside a tool group, the results
+        # that answer the head's last call stay with it, as in the built-in compaction. Cut at ``head_end``
+        # they were in no episode, and the host then stripped the unanswered calls from the head.
+        compressed = self._assemble_head(messages, compress_start)
         # The block is a user message, so a head whose last *template-visible* role is user needs the
         # filler first: a strict-alternation template counts neither role:tool nor assistant(tool_calls),
         # so "head ends with a tool result" reads as user → user. Same rule as the base's summary role.
@@ -633,19 +657,34 @@ class CtxpkgCompactionMixin:
 
     def _episodes_for_span(self, span: list[dict[str, Any]], settings: CtxpkgSettings,
                            store: EpisodeStore) -> list[Episode]:
-        """The span's turns as episodes, with the engine's own rows and pre-turn leftovers dropped."""
+        """The span's turns as episodes, with the engine's own rows dropped.
+
+        The rows before the span's first user row are the rest of a turn that opened before the window (in
+        the protected head, or in the tail an earlier compaction kept). They leave the prompt with the
+        span, so they are a leading episode, numbered as the turn before the first one cut here. A recall
+        pair an earlier compaction moved forward is not among them: its text is an entry already.
+
+        A window with no user row gives no episode at all, as before: the compaction is then a no-op, the
+        rows stay in the prompt, and nothing has left it.
+        """
+        leading: list[dict[str, Any]] = []
         messages: list[dict[str, Any]] = []
         started = False
         for message in span:
             if is_state_note(message) or is_state_filler(message):
                 continue
             if not started and message.get("role") != "user":
-                continue  # nothing before the span's first user message can open an episode
+                if not (self._recall_ref_of(message, span) and (
+                        message.get("role") == "tool" or not message_text(message).strip())):
+                    leading.append(message)
+                continue
             started = True
             messages.append(message)
         if not messages:
             return []
-        return segment(messages, max_chars=settings.max_episode_chars, first_turn=store.next_turn())
+        first_turn = store.next_turn()
+        episodes = leading_episodes(leading, max_chars=settings.max_episode_chars, turn=max(0, first_turn - 1))
+        return episodes + segment(messages, max_chars=settings.max_episode_chars, first_turn=first_turn)
 
     def _warm_recall_pairs(self, span: list[dict[str, Any]], store: EpisodeStore, turn: int,
                            warm_turns: int) -> list[dict[str, Any]]:

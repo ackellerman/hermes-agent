@@ -266,16 +266,23 @@ def test_a_session_that_never_started_behaves_as_before_the_gate(tmp_path, monke
 
 # ── the sweep and the tools ──────────────────────────────────────────────────
 
-def test_only_an_interactive_session_start_sweeps(tmp_path, monkeypatch):
+def test_only_an_interactive_session_sweeps_and_not_at_its_start(tmp_path, monkeypatch):
+    """No session start sweeps (a fork is not yet known as one there); the cold pass of an interactive
+    session does, and a machine-paced session's does not."""
     other, expired, _live = _seed(tmp_path, monkeypatch)
     engine = _engine(tmp_path, monkeypatch)
     before = _snapshot(tmp_path)
+    rows = [{"role": "system", "content": "s"}, {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi"}]
 
     for platform in ("cron", "subagent", "webhook"):
         engine.on_session_start(SESSION, platform=platform)
+        engine.prune_tool_results_only(list(rows), cold_cache=True)
     assert _snapshot(tmp_path) == before and (other.root / f"{expired}.md").is_file()
 
     engine.on_session_start(SESSION, platform="discord")
+    assert _snapshot(tmp_path) == before, "an interactive session start swept or wrote"
+    engine.prune_tool_results_only(list(rows), cold_cache=True)
     assert not (other.root / f"{expired}.md").exists()
 
 

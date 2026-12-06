@@ -40,6 +40,18 @@ MAX_EPISODE_BYTES = 20 * 1024 * 1024
 DAY_SECONDS = 86_400.0
 # ``ctxpkg.expire_days``: how long an entry lives from its creation when nothing extends it.
 EXPIRE_DAYS = 30
+
+
+def expire_days_value(value: Any) -> float:
+    """*value* as a number of days, or ``EXPIRE_DAYS`` (30): None is the default, and anything that is not a
+    positive finite number (0, a negative number, NaN, an infinity, a bool, text) falls back to it with a
+    WARNING. An entry is never created already expired, and never by accident without an end."""
+    if value is None:
+        return float(EXPIRE_DAYS)
+    if not isinstance(value, bool) and isinstance(value, (int, float)) and 0 < value < float("inf"):
+        return float(value)
+    logger.warning("ctxpkg.expire_days must be a positive number of days, got %r; using %d", value, EXPIRE_DAYS)
+    return float(EXPIRE_DAYS)
 _OPEN_RETRY_SECONDS = 0.02
 
 SCHEMA = (
@@ -203,9 +215,7 @@ def add_entry(base: Path | str, *, lineage: str, ref: str, text: str, kind: str 
             raise ValueError(f"unknown entry kind {kind!r}")
         created_at = time.time() if created_at is None else float(created_at)
         if expires_at is None:
-            days = EXPIRE_DAYS if expire_days is None else float(expire_days)
-            if not days > 0:
-                raise ValueError(f"expire_days must be positive, got {expire_days!r}")
+            days = expire_days_value(expire_days)
             expires_at = created_at + days * DAY_SECONDS
         id_list = [str(value) for value in ids]
         summary = summary if isinstance(summary, str) else ""
