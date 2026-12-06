@@ -74,7 +74,7 @@ class _Fake:
                     time.sleep(fake.delay)
                 texts = body.get("input") or []
                 if fake.fail_after is not None and len(fake.requests) > fake.fail_after:
-                    return self._send(500, {"error": {"message": "the fake is failing"}})
+                    return self._send(400, {"error": {"message": "the fake refuses this input"}})
                 if fake.too_large_over is not None and any(len(text) > fake.too_large_over for text in texts):
                     return self._send(500, {"error": {"code": 500, "type": "server_error", "message":
                                                       "input is too large to process. increase the physical "
@@ -279,7 +279,8 @@ def test_an_input_too_large_is_retried_with_the_text_halved_until_it_fits(tmp_pa
     result = embed.embed_missing(_base(tmp_path), _settings(fake))
     assert (result["embedded"], result["failed"], result["skipped"]) == (0, False, 1)
     assert [len(request["input"][0]) for request in fake.requests] == [4001, 2000, 1000, 500]
-    assert _vectors(tmp_path)[1][1:] == (f"{MODEL}#failed-1", None)
+    # (no row was embedded in that pass, so the refusal does not count: gate round 2, F-1)
+    assert _vectors(tmp_path)[1][1:] == (f"{MODEL}#failed-0", None)
     # a larger window: halved until it fits
     fake.too_large_over = 1000
     fake.requests.clear()
@@ -337,7 +338,7 @@ def test_embed_missing_takes_at_most_twenty_rows_and_passes_over_a_refused_row(t
     assert (first["embedded"], first["failed"], len(fake.requests)) == (20, False, 20)
     fake.fail_after = 22
     second = embed.embed_missing(_base(tmp_path), settings)
-    # two more succeed; the server refuses the last three (HTTP 500), each is tried and passed over
+    # two more succeed; the server refuses the last three (HTTP 400), each is tried and passed over
     assert (second["embedded"], second["failed"], second["skipped"], len(fake.requests)) == (2, False, 3, 25)
     assert sum(vector is not None for _, _, vector in _vectors(tmp_path)) == 22
     fake.fail_after = None

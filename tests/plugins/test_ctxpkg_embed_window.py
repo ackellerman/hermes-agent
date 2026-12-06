@@ -72,8 +72,9 @@ class FakeLlama:
                     self._send(fake.status, {"error": {"code": fake.status, "message": "Loading model",
                                                        "type": "unavailable_error"}})
                 elif fake.poison and fake.poison in text:
-                    self._send(500, {"error": {"code": 500, "message": "failed to tokenize the input",
-                                               "type": "server_error"}})
+                    # A refusal of this input (a 500 is the service's: gate round 2, F-1).
+                    self._send(400, {"error": {"code": 400, "message": "failed to tokenize the input",
+                                               "type": "invalid_request_error"}})
                 elif tokens > fake.window and fake.family == "qwen3":
                     self._send(400, {"error": {
                         "code": 400, "type": "exceed_context_size_error", "n_prompt_tokens": tokens,
@@ -202,9 +203,12 @@ def test_a_permanently_failing_row_does_not_stop_the_twenty_rows_after_it(tmp_pa
     assert first["embedded"] == 20 and first["failed"] is False and first["skipped"] == 1, first
     assert [rows[ref] for ref in good] == [(MODEL, True)] * 20, "the row before them stopped the pass"
     assert rows[bad] == (f"{MODEL}#failed-1", False)
-    # it is tried again twice, then marked and left alone
-    assert embed_module.embed_missing(base, settings)["skipped"] == 1
-    assert embed_module.embed_missing(base, settings)["skipped"] == 1
+    # it is tried again twice in passes that embed another row (only those count a refusal), then marked
+    # and left alone
+    for n in range(2):
+        _write(store, f"user: orchard late note {n}\nassistant: noted\n", n + 30)
+        again = embed_module.embed_missing(base, settings)
+        assert (again["embedded"], again["skipped"]) == (1, 1), again
     assert _rows(base)[bad] == (f"{MODEL}#failed-3", False)
     before = len(fake.sent)
     later = embed_module.embed_missing(base, settings)
@@ -218,7 +222,7 @@ def test_a_permanently_failing_row_does_not_stop_the_twenty_rows_after_it(tmp_pa
     assert bad in [row["ref"] for row in found["results"]] and found["mode"] == "hybrid"
     # a rewrite of the entry, or another model, starts it afresh
     other = embed_module.EmbedSettings(url=fake.url, model="another-model")
-    assert embed_module.embed_missing(base, other, limit=30)["embedded"] == 21
+    assert embed_module.embed_missing(base, other, limit=30)["embedded"] == 23
 
 
 def test_a_row_refused_before_is_tried_after_the_rows_never_refused(tmp_path, llama):

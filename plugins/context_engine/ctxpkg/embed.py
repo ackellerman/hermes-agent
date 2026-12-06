@@ -62,7 +62,8 @@ MIN_CHARS = 500
 MAX_ROW_FAILURES = 3
 FAILED_MARK = "#failed-"
 # The statuses that speak of the input, not of the service.
-_ROW_STATUSES = (400, 413, 422, 500)
+# A 500 is the service's (llama-server answers an over-window input with 400): it stops the pass, marks nothing.
+_ROW_STATUSES = (400, 413, 422)
 _OVER_WINDOW = ("too large", "exceed_context_size", "exceeds the available context size")
 # All the requests of one ``embed_missing`` call together: what one compaction may spend on embeddings.
 MISSING_BUDGET_SECONDS = 5.0
@@ -281,7 +282,8 @@ def embed_missing(base: Path | str, settings: EmbedSettings, *, limit: int = MIS
                 " ORDER BY (embed_model IS NOT NULL AND substr(embed_model, 1, ?) = ?), id LIMIT ?",
                 (settings.model, f"{mark}{MAX_ROW_FAILURES}", moment, len(mark), mark, 2 * limit)).fetchall()
             length = stored_length(connection, settings.model)
-        works = length is not None
+        # Only a row embedded in this pass shows the service works; a vector stored earlier does not.
+        works = False
         for entry_id, lineage, ref, summary, ids_json, marked in rows:
             if embedded >= limit:
                 break

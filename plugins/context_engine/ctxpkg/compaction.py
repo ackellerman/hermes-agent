@@ -488,8 +488,15 @@ class CtxpkgCompactionMixin:
             sizes = [len(text) for text in rendered]
             stored_ids = [extract_ids(text) for text in stored]
             ids = [extract_ids(text) for text in rendered]
-            stored[0] = self._rows_the_base_dropped(
-                canonical_messages, messages, head_end, compress_start, compress_end) + stored[0]
+            # Optional: a failure here costs the dropped rows, never the compaction (a structured seat has no net).
+            try:
+                dropped = self._rows_the_base_dropped(
+                    canonical_messages, messages, head_end, compress_start, compress_end)
+            except Exception:
+                logger.warning("ctxpkg could not store the rows the compaction drops; the episodes are written "
+                               "without them", exc_info=True)
+                dropped = ""
+            stored[0] = dropped + stored[0]
         else:
             pruned_row = {id(whole): pruned for whole, pruned in zip(whole_span, span)}
             stored = [redact_derived_text(render(episode)) for episode in episodes]

@@ -310,6 +310,14 @@ def _embed(root: Path, settings: Any) -> dict[str, Any]:
 
     if settings is None or not getattr(settings, "enabled", False):
         return {"status": "off", "embedded": 0}
+    # A row marked ``<model>#failed-n`` and still without a vector is tried again: a reindex by hand is the
+    # way back for a row an earlier pass gave up on.
+    try:
+        with closing(_index.connect(root)) as connection:
+            connection.execute("UPDATE entries SET embed_model=NULL WHERE embed_model LIKE ? AND vector IS NULL",
+                               (f"%{_embed_module.FAILED_MARK}%",))
+    except Exception:
+        logger.debug("ctxpkg reindex could not clear the failure marks", exc_info=True)
     return _embed_module.embed_missing(root, settings, limit=1_000_000, timeout=EMBED_TIMEOUT_SECONDS,
                                        budget=EMBED_BUDGET_SECONDS)
 
