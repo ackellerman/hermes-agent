@@ -260,7 +260,7 @@ def test_an_entry_is_embedded_from_its_summary_ids_head_and_tail(tmp_path, monke
     assert len(embed.entry_text("s", [], "x" * 9000, 500)) == 500
 
 
-def test_an_input_too_large_is_retried_once_with_the_text_halved(tmp_path, monkeypatch, fake):
+def test_an_input_too_large_is_retried_with_the_text_halved_until_it_fits(tmp_path, monkeypatch, fake):
     embed = _embed()
     store = _store(tmp_path, monkeypatch)
     store.write_episode("kitten " + "k" * 2993, turn_first=1, turn_last=1)
@@ -272,14 +272,20 @@ def test_an_input_too_large_is_retried_once_with_the_text_halved(tmp_path, monke
     first, second = fake.texts()
     assert (len(first), len(second)) == (3000, 1500) and first.startswith(second)
     assert _vectors(tmp_path)[0][1] == MODEL and _vectors(tmp_path)[0][2] == struct.pack("<4f", 1, 0, 0, 0)
-    # still too large after one halving: one retry, then a failure, and no vector
+    # still too large after every halving down to 500 characters: the row is refused, marked, and has no vector
     store.write_episode("tractor " + "t" * 9000, turn_first=2, turn_last=2)
+    fake.too_large_over = 300
+    fake.requests.clear()
+    result = embed.embed_missing(_base(tmp_path), _settings(fake))
+    assert (result["embedded"], result["failed"], result["skipped"]) == (0, False, 1)
+    assert [len(request["input"][0]) for request in fake.requests] == [4001, 2000, 1000, 500]
+    assert _vectors(tmp_path)[1][1:] == (f"{MODEL}#failed-1", None)
+    # a larger window: halved until it fits
     fake.too_large_over = 1000
     fake.requests.clear()
     result = embed.embed_missing(_base(tmp_path), _settings(fake))
-    assert (result["embedded"], result["failed"]) == (0, True)
-    assert len(fake.requests) == 2
-    assert _vectors(tmp_path)[1][1:] == (None, None)
+    assert (result["embedded"], result["failed"], len(fake.requests)) == (1, False, 3)
+    assert _vectors(tmp_path)[1][1] == MODEL
 
 
 def test_a_vector_of_the_wrong_length_is_rejected(tmp_path, monkeypatch, fake):
@@ -319,7 +325,7 @@ def test_vectors_are_stored_normalised_float32(tmp_path, monkeypatch, fake):
     assert struct.unpack("<4f", vector) == pytest.approx((0.6, 0.0, 0.8, 0.0))
 
 
-def test_embed_missing_takes_at_most_twenty_rows_and_stops_at_the_first_failure(tmp_path, monkeypatch, fake):
+def test_embed_missing_takes_at_most_twenty_rows_and_passes_over_a_refused_row(tmp_path, monkeypatch, fake):
     embed = _embed()
     store = _store(tmp_path, monkeypatch)
     for number in range(25):
@@ -331,8 +337,8 @@ def test_embed_missing_takes_at_most_twenty_rows_and_stops_at_the_first_failure(
     assert (first["embedded"], first["failed"], len(fake.requests)) == (20, False, 20)
     fake.fail_after = 22
     second = embed.embed_missing(_base(tmp_path), settings)
-    # two more succeed, the third fails, the last two are not tried
-    assert (second["embedded"], second["failed"], len(fake.requests)) == (2, True, 23)
+    # two more succeed; the server refuses the last three (HTTP 500), each is tried and passed over
+    assert (second["embedded"], second["failed"], second["skipped"], len(fake.requests)) == (2, False, 3, 25)
     assert sum(vector is not None for _, _, vector in _vectors(tmp_path)) == 22
     fake.fail_after = None
     assert embed.embed_missing(_base(tmp_path), settings)["embedded"] == 3

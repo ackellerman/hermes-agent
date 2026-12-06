@@ -10,9 +10,20 @@ text, cut by characters; stored L2-normalised as little-endian float32 in ``entr
 name in ``entries.embed_model``. A row whose ``embed_model`` is not the configured model counts as having no
 vector.
 
-``embed_missing`` is the one mechanism that fills vectors: at most ``MISSING_LIMIT`` live rows a call, one
-request per row, stopping at the first failure. An "input is too large" answer is retried once with the text
-halved. A vector whose length differs from the ones already stored for the model is rejected.
+``embed_missing`` is the one mechanism that fills vectors: at most ``MISSING_LIMIT`` live rows a call.
+
+An input over the model's window is refused by llama-server in two ways, and both are read as "halve it":
+HTTP 400 ``exceed_context_size_error`` ("request (N tokens) exceeds the available context size") and HTTP
+500 "input (N tokens) is too large to process". The text is halved until it fits or would go under
+``MIN_CHARS`` (500); then that row is refused.
+
+A row the server refuses (HTTP 400, 413, 422 or 500) is passed over and the pass goes on. It is marked in
+the columns there are: ``embed_model`` = ``<model>#failed-<n>`` with no vector. A marked row is tried after
+the rows never refused; *n* goes up by one a pass, but only in a pass that has shown the service works (a
+vector of this model is stored, or the pass embedded a row); at ``MAX_ROW_FAILURES`` (3) the row is not
+sent again. Keyword search finds it all the same. A rewrite of the entry or another model starts it afresh.
+A failure of the service (no answer, a timeout, any other status, a vector of another length) stops the
+pass and marks nothing, and so do ``MAX_ROW_FAILURES`` refusals in a row before anything was embedded.
 
 Nothing here raises to a caller except ``embed_text`` (``EmbedError``); ``embed_missing`` answers a dict.
 """
@@ -45,6 +56,14 @@ HEAD_CHARS = 3_000
 TAIL_CHARS = 1_000
 MISSING_LIMIT = 20
 MISSING_TIMEOUT_SECONDS = 5.0
+# Halving an over-window text stops before it would go under this many characters.
+MIN_CHARS = 500
+# Refusals after which a row is not sent again (``<model>#failed-3`` in ``entries.embed_model``).
+MAX_ROW_FAILURES = 3
+FAILED_MARK = "#failed-"
+# The statuses that speak of the input, not of the service.
+_ROW_STATUSES = (400, 413, 422, 500)
+_OVER_WINDOW = ("too large", "exceed_context_size", "exceeds the available context size")
 # All the requests of one ``embed_missing`` call together: what one compaction may spend on embeddings.
 MISSING_BUDGET_SECONDS = 5.0
 QUERY_TIMEOUT_SECONDS = 3.0
@@ -55,8 +74,12 @@ class EmbedError(Exception):
     """The embedding endpoint could not give a usable vector."""
 
 
-class _TooLarge(EmbedError):
-    """The endpoint refused the input as too large."""
+class _Refused(EmbedError):
+    """The endpoint answered, and refused this input (a status of ``_ROW_STATUSES``)."""
+
+
+class _TooLarge(_Refused):
+    """The endpoint refused the input as over the model's window."""
 
 
 @dataclass(frozen=True)
@@ -150,8 +173,10 @@ def _request(settings: EmbedSettings, text: str, timeout: float) -> list[Any]:
         raise EmbedError(f"no answer within {limit:.1f} s")
     if status != 200:
         detail = raw.decode("utf-8", "replace")
-        if "too large" in detail.lower():
+        if any(mark in detail.lower() for mark in _OVER_WINDOW):
             raise _TooLarge(f"HTTP {status}: {detail[:200]}")
+        if status in _ROW_STATUSES:
+            raise _Refused(f"HTTP {status}: {detail[:200]}")
         raise EmbedError(f"HTTP {status}: {detail[:200]}")
     try:
         data = json.loads(raw)
@@ -175,15 +200,25 @@ def _pack(vector: list[Any]) -> bytes:
 
 
 def embed_text(settings: EmbedSettings, text: str, timeout: float) -> bytes:
-    """One normalised float32 vector for *text*; one retry with the text halved when it is too large."""
+    """One normalised float32 vector for *text*, in *timeout* seconds by the wall clock for all its requests.
+
+    A text the endpoint refuses as over its window is halved and sent again, until it fits or the next half
+    would be under ``MIN_CHARS``; then the refusal is raised.
+    """
     if not settings.enabled:
         raise EmbedError("no embedding model is configured (ctxpkg.embed.model)")
     text = text[:MAX_CHARS]
-    try:
-        vector = _request(settings, text, timeout)
-    except _TooLarge:
-        vector = _request(settings, text[:max(1, len(text) // 2)], timeout)
-    return _pack(vector)
+    deadline = time.monotonic() + max(0.001, float(timeout))
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0.0:
+            raise EmbedError(f"no answer within {float(timeout):.1f} s")
+        try:
+            return _pack(_request(settings, text, left))
+        except _TooLarge:
+            if len(text) // 2 < MIN_CHARS:
+                raise
+            text = text[:len(text) // 2]
 
 
 def stored_length(connection: sqlite3.Connection, model: str) -> int | None:
@@ -199,8 +234,11 @@ def embed_missing(base: Path | str, settings: EmbedSettings, *, limit: int = MIS
     """Embed live rows that have no vector from the configured model; never raises.
 
     Answers ``{"status": "off"|"absent", "embedded": 0}`` when there is nothing to call, else
-    ``{"status": "ok", "embedded": n, "failed": bool}`` with ``error`` beside a failure. No database
-    transaction is held across a request.
+    ``{"status": "ok", "embedded": n, "failed": bool}`` with ``error`` beside a failure, and ``skipped``
+    (the rows the server refused in this call) when there are any. ``failed`` is a pass that was stopped:
+    by a failure of the service, or by ``MAX_ROW_FAILURES`` refusals in a row with nothing embedded. A
+    refused row is passed over and marked (see the module's text). No database transaction is held across
+    a request.
 
     *budget* seconds bound all the requests of the call together: the deadline is checked before each
     request, and a request gets no longer than what is left of it. A call that ran out answers
@@ -212,15 +250,41 @@ def embed_missing(base: Path | str, settings: EmbedSettings, *, limit: int = MIS
         return {"status": "absent", "embedded": 0}
     embedded = 0
     deadline = time.monotonic() + max(0.0, float(budget))
+    limit = max(1, int(limit))
+    mark = settings.model + FAILED_MARK
+    refused: list[tuple[int, str, str, int]] = []
+    works = False
+
+    def answer(**extra: Any) -> dict[str, Any]:
+        """The call's answer, after the refused rows are marked (one more failure each when the service
+        was seen to work, the same count otherwise: a marked row is tried after the others)."""
+        if refused:
+            with suppress(Exception), closing(_index.connect(base)) as connection:
+                for entry_id, lineage, ref, count in refused:
+                    connection.execute(
+                        "UPDATE entries SET embed_model=?, vector=NULL WHERE id=? AND lineage=? AND ref=?"
+                        " AND (vector IS NULL OR embed_model IS NOT ?)",
+                        (f"{mark}{min(MAX_ROW_FAILURES, count + (1 if works else 0))}", entry_id, lineage, ref,
+                         settings.model))
+            extra["skipped"] = len(refused)
+        return {"status": "ok", "embedded": embedded, "failed": False, **extra}
+
     try:
         moment = time.time() if now is None else float(now)
         with closing(_index.connect(base)) as connection:
+            # Rows never refused first, then the refused ones; a row at MAX_ROW_FAILURES is left out. A
+            # refused row does not use the call's limit up, so more rows are read than may be embedded.
             rows = connection.execute(
-                "SELECT id, lineage, ref, summary, ids FROM entries"
-                " WHERE (vector IS NULL OR embed_model IS NOT ?) AND (expires_at IS NULL OR expires_at > ?)"
-                " ORDER BY id LIMIT ?", (settings.model, moment, max(1, int(limit)))).fetchall()
+                "SELECT id, lineage, ref, summary, ids, embed_model FROM entries"
+                " WHERE (vector IS NULL OR embed_model IS NOT ?) AND embed_model IS NOT ?"
+                " AND (expires_at IS NULL OR expires_at > ?)"
+                " ORDER BY (embed_model IS NOT NULL AND substr(embed_model, 1, ?) = ?), id LIMIT ?",
+                (settings.model, f"{mark}{MAX_ROW_FAILURES}", moment, len(mark), mark, 2 * limit)).fetchall()
             length = stored_length(connection, settings.model)
-        for entry_id, lineage, ref, summary, ids_json in rows:
+        works = length is not None
+        for entry_id, lineage, ref, summary, ids_json, marked in rows:
+            if embedded >= limit:
+                break
             path = _index.episode_file(base, lineage, ref)
             try:
                 # A file over the cap is not read: the entry is embedded from its summary and ids alone.
@@ -240,7 +304,7 @@ def embed_missing(base: Path | str, settings: EmbedSettings, *, limit: int = MIS
                 continue
             left = deadline - time.monotonic()
             if left <= 0.0:
-                return {"status": "ok", "embedded": embedded, "failed": False, "budget_spent": True}
+                return answer(budget_spent=True)
             try:
                 vector = embed_text(settings, text, min(float(timeout), left))
                 if length is not None and len(vector) != length:
@@ -248,16 +312,25 @@ def embed_missing(base: Path | str, settings: EmbedSettings, *, limit: int = MIS
             except EmbedError as exc:
                 logger.debug("ctxpkg embedding failed for %s/%s: %s", lineage, ref, exc)
                 if time.monotonic() >= deadline:  # the request was cut by the budget, not refused
-                    return {"status": "ok", "embedded": embedded, "failed": False, "budget_spent": True}
-                return {"status": "ok", "embedded": embedded, "failed": True, "error": str(exc)}
+                    return answer(budget_spent=True)
+                if not isinstance(exc, _Refused):  # the service, not this row: stop, and count nothing
+                    return answer(failed=True, error=str(exc))
+                count = 0
+                if isinstance(marked, str) and marked.startswith(mark) and marked[len(mark):].isdigit():
+                    count = int(marked[len(mark):])
+                refused.append((entry_id, lineage, ref, count))
+                if not embedded and len(refused) >= MAX_ROW_FAILURES:
+                    return answer(failed=True, error=str(exc))
+                continue
             length = len(vector)
+            works = True
             with closing(_index.connect(base)) as connection:
                 connection.execute(
                     "UPDATE entries SET embed_model=?, vector=? WHERE id=? AND lineage=? AND ref=?"
                     " AND (vector IS NULL OR embed_model IS NOT ?)",
                     (settings.model, vector, entry_id, lineage, ref, settings.model))
             embedded += 1
-        return {"status": "ok", "embedded": embedded, "failed": False}
+        return answer()
     except Exception as exc:
         logger.debug("ctxpkg embed_missing failed", exc_info=True)
         return {"status": "ok", "embedded": embedded, "failed": True, "error": f"{type(exc).__name__}: {exc}"}
