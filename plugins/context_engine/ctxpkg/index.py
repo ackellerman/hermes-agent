@@ -178,7 +178,8 @@ def add_entry(base: Path | str, *, lineage: str, ref: str, text: str, kind: str 
               created_at: float | None = None, expires_at: float | None = None,
               expire_days: float | None = None, summary: str = "",
               ids: Iterable[str] = (), tool: str | None = None, archive: str | None = None,
-              outcome: dict[str, Any] | None = None) -> int | None:
+              outcome: dict[str, Any] | None = None, offload_event: bool = False,
+              session_id: str | None = None) -> int | None:
     """Insert the entry row and its FTS row for one episode file; returns the entry id, or None on any error.
 
     Never raises: an index error is logged at DEBUG. A caller that needs to know why passes a dict as
@@ -191,6 +192,11 @@ def add_entry(base: Path | str, *, lineage: str, ref: str, text: str, kind: str 
     A new entry is created with an expiry: *expires_at* when given, else ``created_at`` plus *expire_days*
     (``EXPIRE_DAYS`` when None). Only ``life.mark(level="permanent")`` removes an expiry. Its id is above
     every id an event names, so the events of a swept entry never come to point at a new one.
+
+    With *offload_event* a NEW entry also gets one ``offload`` event in the same transaction: the entry's
+    id, *session_id* (the session whose compaction or cold prune stored it), its creation time, and a
+    detail of ``kind``, ``lineage``, ``ref`` and ``chars`` (no entry text). A row that already exists gets
+    none, and neither does a reindex, which stores nothing new.
     """
     try:
         if kind not in KINDS:
@@ -226,6 +232,13 @@ def add_entry(base: Path | str, *, lineage: str, ref: str, text: str, kind: str 
                         " ids, tool, archive) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                         (entry_id, lineage, ref, kind, created_at, float(expires_at), len(text), summary,
                          ids_json, tool, archive))
+                    if offload_event:
+                        connection.execute(
+                            "INSERT INTO events (at, entry_id, session_id, action, reason, detail)"
+                            " VALUES (?,?,?,?,?,?)",
+                            (created_at, entry_id, session_id or None, "offload", None, json.dumps(
+                                {"kind": kind, "lineage": lineage, "ref": ref, "chars": len(text)},
+                                sort_keys=True)))
                 connection.execute("INSERT INTO entries_fts (rowid, summary, ids, body) VALUES (?,?,?,?)",
                                    (entry_id, summary, " ".join(id_list), text))
                 connection.execute("COMMIT")

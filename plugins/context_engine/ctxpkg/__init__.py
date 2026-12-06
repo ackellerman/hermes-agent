@@ -214,6 +214,7 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
         """The episode store for this engine's session (resolved per call; cheap and rotation-stable)."""
         store = EpisodeStore.for_session(self._session_id, self._session_db)
         store.expire_days = getattr(getattr(self, "_view_settings", None), "expire_days", None)
+        store.session_id = self._session_id or None
         # One memory of a locked index for every store this engine resolves (60 s, ``store.py``): the
         # compactions and session starts that follow one that waited do not wait again.
         store._lock_memory = self.__dict__.setdefault("_index_lock_memory", {"until": 0.0})

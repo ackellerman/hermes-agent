@@ -124,6 +124,9 @@ class EpisodeStore:
         self.root = Path(root)
         # ``ctxpkg.expire_days`` for the entries this store indexes; None is the index's default (30).
         self.expire_days: float | None = None
+        # The session whose writes this store takes: it is the ``session_id`` of each entry's ``offload``
+        # event (``index.add_entry``). The engine sets it; a store with none writes no event.
+        self.session_id: str | None = None
         # When an index write last ran into a locked database (``{"until": monotonic seconds}``). While it
         # holds, writes skip the index instead of waiting the timeout again. The engine hands every store
         # it resolves the same dict, so the memory outlives one store object; a store alone keeps its own.
@@ -289,7 +292,8 @@ class EpisodeStore:
             _index.add_entry(self.root.parent, lineage=self.root.name, ref=row["ref"], text=text,
                              created_at=row["created_at"], expire_days=self.expire_days,
                              summary=row["summary"], ids=row["ids"], kind=row.get("kind", "turn"),
-                             tool=row.get("tool"), archive=row.get("archive"), outcome=outcome)
+                             tool=row.get("tool"), archive=row.get("archive"), outcome=outcome,
+                             offload_event=bool(self.session_id), session_id=self.session_id)
             if outcome.get("status") == "locked":
                 self._note_index_locked()
                 _logger.warning(
