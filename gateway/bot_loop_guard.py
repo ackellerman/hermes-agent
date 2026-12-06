@@ -237,6 +237,7 @@ class HeldEntry:
     """One held Discord bot message: the adapter's finished ``MessageEvent`` itself, kept in memory as is."""
 
     __slots__ = (
+        "account",
         "arrived",
         "ask",
         "attempts",
@@ -260,6 +261,7 @@ class HeldEntry:
         self.ref = ref
         self.ask = ask
         self.person_released = False    # a person wrote: no timer, goes by the pace rule alone
+        self.account = False            # queued by the account gate: replays in order once it clears, no backoff
         self.immediate = False          # back at the head after a failed hand-over: due at the next wake
         self.attempts = 0
         self.discarded = False
@@ -563,6 +565,7 @@ class BotLoopGuard:
     def _hold_locked(self, hold, conversation, seat, event, ask, chain, now, settings, *,
                      account: bool = False) -> HeldEntry:
         entry = HeldEntry(event, seat, conversation, now, f"{int(time.time())}-{next(self._ref_numbers)}", ask)
+        entry.account = account
         if not hold.queue:
             hold.timer_base = now
         hold.queue.append(entry)
@@ -655,7 +658,7 @@ class BotLoopGuard:
                 if gate == math.inf:
                     continue
                 head = hold.queue[0]
-                if head.person_released or head.immediate or not settings.enabled:
+                if head.person_released or head.immediate or head.account or not settings.enabled:
                     due = 0.0
                 else:
                     wait, _capped = self._wait(hold.level, settings)
@@ -669,8 +672,10 @@ class BotLoopGuard:
     def take_due(self, conversation: Hashable, can_start: Callable[[HeldEntry], bool]):
         """Pop the queue head of ``conversation`` if it is due and ``can_start(head)`` agrees (no running turn, the
         runner's own view). Opens the turn record, marks the event released and does the accounting. Returns
-        ``(entry, reason, age_seconds)`` or None. ``reason`` is ``timer``, ``human``, ``disabled`` or ``retry``. While
-        the account gate holds ``conversation`` nothing is taken; once it clears the queue goes on in order."""
+        ``(entry, reason, age_seconds)`` or None. ``reason`` is ``timer``, ``human``, ``disabled``, ``retry`` or
+        ``account``. While the account gate holds ``conversation`` nothing is taken; once it clears the queue goes
+        on in order, and the messages the gate queued are handed over one per turn without the rate backoff (they
+        are a delayed backlog, not loop traffic: no window count, no backoff level, no runaway pause)."""
         settings = self._settings()
         now = self._clock()
         with self._lock:
@@ -697,6 +702,8 @@ class BotLoopGuard:
                 reason = "human"
             elif head.immediate:
                 reason = "retry"
+            elif head.account:
+                reason = "account"  # queued by the account gate, which has cleared: FIFO replay, not rate traffic
             else:
                 reason = "timer"
                 if hold.paused:
@@ -731,7 +738,8 @@ class BotLoopGuard:
                         hold.notice_pause = True
                         self._jobs.append(NoticeJob("pause", conversation, head.seat, source, []))
             nxt = hold.queue[0] if hold.queue else None
-            hold.timer_base = now if nxt is not None and not (nxt.person_released or nxt.immediate) else None
+            hold.timer_base = (now if nxt is not None and not (nxt.person_released or nxt.immediate or nxt.account)
+                               else None)
             self._mark_released(head.seat, head.event, now)
             self._records[conversation] = _Record(head, head.seat, now)
             return head, reason, max(0.0, now - head.arrived)
