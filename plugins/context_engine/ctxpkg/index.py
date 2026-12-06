@@ -242,6 +242,24 @@ def add_entry(base: Path | str, *, lineage: str, ref: str, text: str, kind: str 
         return None
 
 
+def add_event(base: Path | str, action: str, *, session_id: str | None = None, reason: str | None = None,
+              detail: dict[str, Any] | None = None, entry_id: int | None = None, now: float | None = None) -> bool:
+    """Append one ``events`` row that belongs to no life change (``native_fallback``); True when written.
+
+    Never raises: an index error is logged at DEBUG. *detail* is stored as JSON and must hold no entry text.
+    """
+    try:
+        with closing(connect(base)) as connection:
+            connection.execute(
+                "INSERT INTO events (at, entry_id, session_id, action, reason, detail) VALUES (?,?,?,?,?,?)",
+                (time.time() if now is None else float(now), entry_id, session_id, action, reason,
+                 json.dumps(detail or {}, sort_keys=True)))
+        return True
+    except Exception:
+        logger.debug("ctxpkg event %s not written", action, exc_info=True)
+        return False
+
+
 def fts_query(text: str) -> str:
     """*text* as an FTS5 query: every term quoted, all required."""
     return " ".join(f'"{term}"' for term in _TERM_RE.findall(text or ""))

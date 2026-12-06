@@ -394,6 +394,8 @@ class CtxpkgCompactionMixin:
         from agent.conversation_compression import _raise_if_stale_attempt
 
         _raise_if_stale_attempt(self)
+        # Why this call cut nothing, for the engine's net: set by the two structural no-ops below.
+        self._episode_no_op = None
         telemetry = self._begin_compress_attempt(current_tokens, force)
         telemetry["has_focus_topic"] = bool(focus_topic)
         # Resolved once: a compaction child row may not exist yet at the moment of a rotation.
@@ -423,6 +425,7 @@ class CtxpkgCompactionMixin:
                 "reference blocks and the protected tail",
                 n_messages,
             )
+            self._episode_no_op = "no_compressible_window"
             return canonical_messages
 
         span = messages[compress_start:compress_end]
@@ -440,6 +443,7 @@ class CtxpkgCompactionMixin:
                 f"the window {compress_start}-{compress_end} holds no user turn to cut into an episode",
                 n_messages,
             )
+            self._episode_no_op = "no_episode_in_span"
             return canonical_messages
         rendered = [render(episode) for episode in episodes]
         ids = [extract_ids(text) for text in rendered]

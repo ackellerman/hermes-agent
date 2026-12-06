@@ -337,20 +337,65 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
     def compress(self, messages: list[dict[str, Any]], current_tokens: int | None = None,
                  focus_topic: str | None = None, force: bool = False, memory_context: str = "",
                  bypass_cooldown: bool = False) -> list[dict[str, Any]]:
-        """The built-in handoff compaction once the view latched; the estimate resets after a compaction.
+        """The episode compaction, with the built-in summary compaction under it as the net.
 
         A machine-paced session gets the built-in compaction and nothing else: no episode, no index row.
+        Once the structured view latched it is the built-in too, and the raw estimate resets after it.
+        Otherwise the episode path runs; when it raises, or cuts nothing at or over the warm cap, the
+        built-in runs on the same input and one ``native_fallback`` event is written.
         """
         if self._machine_paced():
             return ContextCompressor.compress(self, messages, current_tokens, focus_topic, force,
                                               memory_context, bypass_cooldown)
-        if not self._structured_latch:
-            return super().compress(messages, current_tokens, focus_topic, force, memory_context,
-                                    bypass_cooldown)
-        result = ContextCompressor.compress(self, messages, current_tokens, focus_topic, force,
-                                            memory_context, bypass_cooldown)
-        self._rough_tokens = 0
+        if self._structured_latch:
+            result = ContextCompressor.compress(self, messages, current_tokens, focus_topic, force,
+                                                memory_context, bypass_cooldown)
+            self._rough_tokens = 0
+            return result
+        try:
+            result = super().compress(messages, current_tokens, focus_topic, force, memory_context,
+                                      bypass_cooldown)
+        except Exception as exc:
+            # The net. A cancellation or a stale attempt is a BaseException and passes straight through.
+            logger.warning("ctxpkg episode compaction failed (%s: %s); falling through to the built-in summary",
+                           type(exc).__name__, exc)
+            return self._native_net(f"episode_error:{type(exc).__name__}", messages, current_tokens, focus_topic,
+                                    force, memory_context, bypass_cooldown)
+        no_op = getattr(self, "_episode_no_op", None)
+        if no_op and self._pressure_tokens(current_tokens) >= self._warm_threshold():
+            # Nothing to cut into episodes while the prompt is at or over the warm cap: below it the no-op stands.
+            return self._native_net(f"no_op:{no_op}", messages, current_tokens, focus_topic, force,
+                                    memory_context, bypass_cooldown)
         return result
+
+    def _pressure_tokens(self, current_tokens: int | None) -> int:
+        """The figure a compaction was asked for: the caller's, else the last real prompt."""
+        try:
+            return int(current_tokens if current_tokens else getattr(self, "last_prompt_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _native_net(self, reason: str, messages: list[dict[str, Any]], current_tokens: int | None,
+                    focus_topic: str | None, force: bool, memory_context: str,
+                    bypass_cooldown: bool) -> list[dict[str, Any]]:
+        """The built-in summary compaction on the input, and one ``native_fallback`` event (best effort).
+
+        The built-in runs at the reported level, not inside ``_warm_figure``: after an anti-thrash strike it
+        skips its summary call for a middle under a tenth of ``threshold_tokens`` and drops the middle
+        instead. A tenth of the reported level is the smaller cut-off, so the net asks for a summary more
+        often, which is what a net is for.
+        """
+        try:
+            from . import index as _index
+
+            _index.add_event(self.store.root.parent, "native_fallback", session_id=self._session_id,
+                             reason=reason, now=self.store_clock(),
+                             detail={"lineage": self.store.root.name,
+                                     "tokens": self._pressure_tokens(current_tokens)})
+        except Exception:
+            logger.debug("ctxpkg native_fallback event not written", exc_info=True)
+        return ContextCompressor.compress(self, messages, current_tokens, focus_topic, force, memory_context,
+                                          bypass_cooldown)
 
     def prune_tool_results_only(self, messages: list[dict[str, Any]], current_tokens: int | None = None, *,
                                 cold_cache: bool = False, turn_start: int | None = None
