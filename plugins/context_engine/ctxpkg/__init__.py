@@ -660,3 +660,21 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
 def register(ctx) -> None:
     """Plugin entry point (``plugins/plugin_loader.py`` calls ``register``; its class fallback passes no args)."""
     ctx.register_context_engine(CtxpkgEngine(model=""))
+    register_command = getattr(ctx, "register_command", None)
+    if callable(register_command):
+        from . import reindex as reindex_module
+
+        # The engine is loaded once per agent; the command is registered once per process (a second
+        # registration of the same name is refused by the host with a WARNING).
+        try:
+            from hermes_cli.plugins import get_plugin_manager
+
+            # Read as the engine loader's own collector reads it (no plugin discovery is started here).
+            known = getattr(get_plugin_manager(), "_plugin_commands", {}).get(reindex_module.COMMAND) or {}
+            if known.get("handler") is reindex_module.handle:
+                return
+        except Exception:
+            logger.debug("ctxpkg could not read the plugin command registry", exc_info=True)
+        register_command(reindex_module.COMMAND, handler=reindex_module.handle,
+                         description="Index this seat's stored episodes for context_search (dry run unless --apply).",
+                         args_hint="reindex [--apply]")
