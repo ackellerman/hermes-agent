@@ -6,6 +6,11 @@ brings an episode back in full as an ordinary tool result, and that use keeps it
 ``ctxpkg.warm_turns`` turns. Compaction (``compaction.py``) appends one reference block per compaction and
 leaves every earlier block byte-identical, so the prefix up to the newest block stays a prompt-cache read.
 
+Beside the lineages sits the seat's index (``index.py``): every episode has an entry with a life (``life.py``),
+is found by ``context_search`` (``search.py``, ``embed.py``), read by ``recall`` from any session as
+``<lineage>/ep-<NNNN>``, kept or lowered by ``context_mark``, and removed by the sweep once it has expired
+(``sweep.py``). The three tools are in ``tools.py``.
+
 The engine subclasses the built-in ``ContextCompressor`` so the host's token accounting, micro-compaction
 settings and ``should_compress`` keep working. The host's ``compression.*`` knobs reach it through
 ``apply_compression_settings`` (``agent/agent_init.py``'s ``_build_context_engine`` calls it for a plugin engine),
@@ -15,6 +20,7 @@ engine would never consume.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 from typing import Any
@@ -23,26 +29,9 @@ from agent.context_compressor import ContextCompressor, _PRUNE_MIN_CHARS
 
 from .compaction import VIEW_STRUCTURED, CtxpkgCompactionMixin, load_settings
 from .episodes import message_text
-from .store import MAX_PART_CHARS, RECALL_REF_RE, EpisodeStore, split_parts
+from .store import RECALL_REF_RE, EpisodeStore
 
 logger = logging.getLogger(__name__)
-
-_RECALL_TOOL = {
-    "name": "recall",
-    "description": (
-        "Read a compacted episode back in full. The context lists episodes as `ep-<NNNN> · turns a-b · k chars · "
-        "summary · ids: ...`; call this with its ref when you need the detail. Text comes back in parts of at "
-        "most 24000 chars, split on line boundaries. Using an episode keeps it warm for a few turns."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "ref": {"type": "string", "description": "Episode ref, exactly ep-<four digits> (e.g. ep-0007)."},
-            "part": {"type": "integer", "description": "1-based part number; default 1.", "minimum": 1},
-        },
-        "required": ["ref"],
-    },
-}
 
 
 class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
@@ -311,45 +300,70 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
         super().on_session_reset()
         self._rough_tokens = 0
 
-    # ── the recall tool ─────────────────────────────────────────────────────
+    # ── the tools: context_search, recall, context_mark ─────────────────────
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
-        return [dict(_RECALL_TOOL)]
+        """``context_search``, ``recall`` and ``context_mark`` (``tools.py``); fresh dicts on every call."""
+        from . import tools as tools_module
+
+        return copy.deepcopy(tools_module.SCHEMAS)
 
     def handle_tool_call(self, name: str, args: dict[str, Any], **kwargs) -> str:
-        if name != "recall":
-            return json.dumps({"error": f"Unknown context engine tool: {name}"})
-        response = self._recall(args)
-        self._record_recall(args, response)
-        return response
+        args = args if isinstance(args, dict) else {}
+        if name == "recall":
+            response = self._recall(args)
+            self._record_recall(args, response)
+            return response
+        if name == "context_search":
+            return self._context_search(args)
+        if name == "context_mark":
+            return self._context_mark(args)
+        return json.dumps({"error": f"Unknown context engine tool: {name}"})
+
+    def _expire_days(self) -> float | None:
+        return getattr(getattr(self, "_view_settings", None), "expire_days", None)
 
     def _recall(self, args: dict[str, Any]) -> str:
+        from . import tools as tools_module
+
         ref = args.get("ref")
-        if not isinstance(ref, str) or not RECALL_REF_RE.fullmatch(ref):
+        if tools_module.parse_ref(ref) is None:
             # Refused before any path is built: a ref is never interpolated into one.
-            return json.dumps({"error": f"ref must be exactly 'ep-' and four digits, got {ref!r}"})
-        raw_part = args.get("part")
+            return json.dumps(tools_module.bad_ref(ref))
         try:
-            # An absent part is 1; an explicit 0 is not silently promoted, it is out of the 1-based range.
-            part = 1 if raw_part is None else int(raw_part)
-        except (TypeError, ValueError):
-            return json.dumps({"error": "part must be a positive integer", "ref": ref})
-        if part < 1:
-            return json.dumps({"error": "part must be a positive integer", "ref": ref})
-        try:
-            store = self.store
-            text = store.read(ref)
-            if text is None:
-                return json.dumps({"error": f"unknown episode ref {ref}", "known": store.nearest(ref, limit=10)})
-            parts = split_parts(text, MAX_PART_CHARS)
-            if part > len(parts):
-                return json.dumps({"error": f"{ref} has {len(parts)} part(s), not {part}", "ref": ref,
-                                   "parts": len(parts)})
-            store.renew(ref)
+            return json.dumps(tools_module.recall(self.store, args, now=self.store_clock(),
+                                                  expire_days=self._expire_days(), session_id=self._session_id))
         except OSError as exc:
             logger.debug("ctxpkg recall of %s failed", ref, exc_info=True)
             return json.dumps({"error": f"could not read {ref}: {exc}"})
-        return json.dumps({"ref": ref, "part": part, "parts": len(parts), "text": parts[part - 1]})
+
+    def _context_search(self, args: dict[str, Any]) -> str:
+        from . import tools as tools_module
+
+        try:
+            embed_settings = load_settings().embed
+        except Exception:  # a config read must never break a search: it answers by keyword
+            logger.debug("ctxpkg settings unreadable for a search", exc_info=True)
+            embed_settings = None
+        try:
+            return json.dumps(tools_module.context_search(self.store.root.parent, args, settings=embed_settings,
+                                                          now=self.store_clock()))
+        except Exception as exc:
+            logger.debug("ctxpkg context_search failed", exc_info=True)
+            return json.dumps({"error": f"context_search failed: {type(exc).__name__}"})
+
+    def _context_mark(self, args: dict[str, Any]) -> str:
+        from . import tools as tools_module
+
+        if tools_module.parse_ref(args.get("ref")) is None:
+            return json.dumps(tools_module.bad_ref(args.get("ref")))
+        try:
+            return json.dumps(tools_module.context_mark(self.store, args, now=self.store_clock(),
+                                                        expire_days=self._expire_days(),
+                                                        session_id=self._session_id))
+        except Exception as exc:
+            logger.debug("ctxpkg context_mark failed", exc_info=True)
+            return json.dumps({"error": f"context_mark failed: {type(exc).__name__}"})
 
     def _record_recall(self, args: dict[str, Any], response: str) -> None:
         """One ``recalls.jsonl`` row for a recall of a ref a pass wrote (only while the view is allowed)."""

@@ -101,6 +101,24 @@ def entry(base: Path | str, lineage: str, ref: str, now: float | None = None) ->
         return None
 
 
+def state(base: Path | str, lineage: str, ref: str, now: float | None = None) -> dict[str, Any]:
+    """Whether ``<lineage>/<ref>`` is ``live``, ``expired`` (not swept yet), ``absent`` or unreadable (``error``).
+
+    ``live`` and ``expired`` carry ``expires_at``. Reads only; never creates the database.
+    """
+    if not _index.index_path(base).exists():
+        return {"status": "absent"}
+    try:
+        with closing(_index.connect(base)) as connection:
+            row = _fetch(connection, lineage, ref)
+        if row is None:
+            return {"status": "absent"}
+        return {"status": "live" if _is_live(row, _now(now)) else "expired", "expires_at": row["expires_at"]}
+    except Exception:
+        logger.debug("ctxpkg entry state read failed for %s/%s", lineage, ref, exc_info=True)
+        return {"status": "error"}
+
+
 def recall(base: Path | str, lineage: str, ref: str, *, now: float | None = None,
            expire_days: float | None = None, session_id: str | None = None) -> dict[str, Any]:
     """Count one recall of a live entry and extend its life; writes one ``recall`` event.

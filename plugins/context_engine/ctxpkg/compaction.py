@@ -22,7 +22,6 @@ import copy
 import json
 import logging
 import re
-import time
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
@@ -337,8 +336,17 @@ class CtxpkgCompactionMixin:
             logger.debug("ctxpkg anchor re-registration failed", exc_info=True)
         self._sweep_store()
 
-    # The sweep's clock; a test replaces it on the instance.
-    store_clock = staticmethod(time.time)
+    @staticmethod
+    def store_clock() -> float:
+        """The clock of the store's life: recall, mark, search and the sweep read it.
+
+        It is the view's clock (``view.now_epoch``), which stamps the episodes a structured pass writes, so
+        an entry is never judged by another clock than the one that created it. A test replaces it on the
+        instance.
+        """
+        from . import view as view_module
+
+        return float(view_module.now_epoch())
 
     def _embed_missing(self, store: EpisodeStore, settings: CtxpkgSettings) -> None:
         """Give the rows that have no vector one (``embed.py``: at most 20, 5 s each, stops at a failure)."""
