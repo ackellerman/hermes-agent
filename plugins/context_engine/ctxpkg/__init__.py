@@ -117,7 +117,9 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
     @property
     def store(self) -> EpisodeStore:
         """The episode store for this engine's session (resolved per call; cheap and rotation-stable)."""
-        return EpisodeStore.for_session(self._session_id, self._session_db)
+        store = EpisodeStore.for_session(self._session_id, self._session_db)
+        store.expire_days = getattr(getattr(self, "_view_settings", None), "expire_days", None)
+        return store
 
     # ── the structured view (``ctxpkg.view: structured``) ───────────────────
 

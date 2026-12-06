@@ -8,6 +8,9 @@ of truth for text; this database is what search and the entry lifecycle read.
 Several processes of one seat (gateway, CLI, cron) may open the file, and SQLite's own locking is the only
 coordination between them: every call here opens its own connection and closes it.
 
+The life of an entry (expiry, recall extension, flag, permanent, degrade) is ``life.py``; reads here filter
+on the expiry.
+
 Every write is fail-open. ``add_entry`` logs an index error at DEBUG and returns ``None``; it never raises,
 so a compaction, a prune or a turn never fails on the index. Stdlib only: this module imports nothing from
 Hermes, so a self-check can load it by file path under any interpreter.
@@ -32,6 +35,9 @@ SCHEMA_VERSION = 1
 BUSY_TIMEOUT_MS = 5000
 _FILE_MODE = 0o600
 KINDS = ("turn", "tool")
+DAY_SECONDS = 86_400.0
+# ``ctxpkg.expire_days``: how long an entry lives from its creation when nothing extends it.
+EXPIRE_DAYS = 30
 
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS entries (
@@ -122,17 +128,27 @@ def _ensure_schema(connection: sqlite3.Connection) -> None:
 
 
 def add_entry(base: Path | str, *, lineage: str, ref: str, text: str, kind: str = "turn",
-              created_at: float | None = None, expires_at: float | None = None, summary: str = "",
+              created_at: float | None = None, expires_at: float | None = None,
+              expire_days: float | None = None, summary: str = "",
               ids: Iterable[str] = (), tool: str | None = None, archive: str | None = None) -> int | None:
     """Insert the entry row and its FTS row for one episode file; returns the entry id, or None on any error.
 
     Never raises: an index error is logged at DEBUG. A row already present for ``(lineage, ref)`` is replaced
     (its FTS row with it): the store refuses to overwrite an episode file, so such a row names a file that is
     gone.
+
+    Every entry is created with an expiry: *expires_at* when given, else ``created_at`` plus *expire_days*
+    (``EXPIRE_DAYS`` when None). Only ``life.mark(level="permanent")`` removes an expiry.
     """
     try:
         if kind not in KINDS:
             raise ValueError(f"unknown entry kind {kind!r}")
+        created_at = time.time() if created_at is None else float(created_at)
+        if expires_at is None:
+            days = EXPIRE_DAYS if expire_days is None else float(expire_days)
+            if not days > 0:
+                raise ValueError(f"expire_days must be positive, got {expire_days!r}")
+            expires_at = created_at + days * DAY_SECONDS
         id_list = [str(value) for value in ids]
         summary = summary if isinstance(summary, str) else ""
         with closing(connect(base)) as connection:
@@ -145,8 +161,7 @@ def add_entry(base: Path | str, *, lineage: str, ref: str, text: str, kind: str 
                 cursor = connection.execute(
                     "INSERT INTO entries (lineage, ref, kind, created_at, expires_at, chars, summary, ids,"
                     " tool, archive) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (lineage, ref, kind, time.time() if created_at is None else float(created_at),
-                     None if expires_at is None else float(expires_at), len(text), summary,
+                    (lineage, ref, kind, created_at, float(expires_at), len(text), summary,
                      json.dumps(id_list, ensure_ascii=False), tool, archive))
                 entry_id = int(cursor.lastrowid or 0)
                 connection.execute("INSERT INTO entries_fts (rowid, summary, ids, body) VALUES (?,?,?,?)",
@@ -168,9 +183,10 @@ def fts_query(text: str) -> str:
     return " ".join(f'"{term}"' for term in _TERM_RE.findall(text or ""))
 
 
-def match(base: Path | str, query: str, limit: int = 30) -> list[dict[str, Any]]:
-    """Entries whose summary, ids or text match every term of *query*, best ``bm25`` first.
+def match(base: Path | str, query: str, limit: int = 30, now: float | None = None) -> list[dict[str, Any]]:
+    """Live entries whose summary, ids or text match every term of *query*, best ``bm25`` first.
 
+    An entry whose expiry is at or before *now* (the wall clock when None) is not returned, swept or not.
     Returns ``[]`` on an empty query, a missing database or any index error (logged at DEBUG).
     """
     expression = fts_query(query)
@@ -180,10 +196,12 @@ def match(base: Path | str, query: str, limit: int = 30) -> list[dict[str, Any]]
         with closing(connect(base)) as connection:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
-                "SELECT e.id, e.lineage, e.ref, e.kind, e.created_at, e.expires_at, e.chars, e.summary"
+                "SELECT e.id, e.lineage, e.ref, e.kind, e.created_at, e.expires_at, e.flagged, e.recalls,"
+                " e.skill, e.chars, e.summary"
                 " FROM entries_fts JOIN entries e ON e.id = entries_fts.rowid"
-                " WHERE entries_fts MATCH ? ORDER BY bm25(entries_fts) LIMIT ?",
-                (expression, max(1, int(limit)))).fetchall()
+                " WHERE entries_fts MATCH ? AND (e.expires_at IS NULL OR e.expires_at > ?)"
+                " ORDER BY bm25(entries_fts) LIMIT ?",
+                (expression, time.time() if now is None else float(now), max(1, int(limit)))).fetchall()
         return [dict(row) for row in rows]
     except Exception:
         logger.debug("ctxpkg index search failed", exc_info=True)

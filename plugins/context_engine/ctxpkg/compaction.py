@@ -62,6 +62,8 @@ _ID_SUMMARY_RE = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{40}(?![0-9A-Za-z])|sa-[0-
 DEFAULT_WARM_TURNS = 8
 DEFAULT_MAX_EPISODE_CHARS = 60_000
 DEFAULT_SUMMARY_MAX_CHARS = 300
+# ``ctxpkg.expire_days`` has no line in ``config_defaults.py``: its default lives here (and in ``index.py``).
+DEFAULT_EXPIRE_DAYS = 30
 # ``ctxpkg.view``: ``off`` keeps today's behaviour byte for byte; ``structured`` serves the request through
 # ``view.py``. ``ctxpkg.structure.*`` bounds what a pass may move and what its judge may write.
 VIEW_OFF = "off"
@@ -98,6 +100,7 @@ class CtxpkgSettings:
     warm_turns: int = DEFAULT_WARM_TURNS
     max_episode_chars: int = DEFAULT_MAX_EPISODE_CHARS
     summary_max_chars: int = DEFAULT_SUMMARY_MAX_CHARS
+    expire_days: int = DEFAULT_EXPIRE_DAYS
     view: str = VIEW_OFF
     debug: bool = DEFAULT_DEBUG
     structure: StructureSettings = StructureSettings()
@@ -183,6 +186,7 @@ def load_settings() -> CtxpkgSettings:
         warm_turns=_coerce_int(block.get("warm_turns"), DEFAULT_WARM_TURNS, 0),
         max_episode_chars=_coerce_int(block.get("max_episode_chars"), DEFAULT_MAX_EPISODE_CHARS, 1),
         summary_max_chars=_coerce_int(block.get("summary_max_chars"), DEFAULT_SUMMARY_MAX_CHARS, 1),
+        expire_days=_coerce_int(block.get("expire_days"), DEFAULT_EXPIRE_DAYS, 1),
         view=view,
         debug=debug,
         structure=structure,

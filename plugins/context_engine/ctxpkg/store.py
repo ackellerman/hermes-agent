@@ -114,6 +114,8 @@ class EpisodeStore:
 
     def __init__(self, root: Path):
         self.root = Path(root)
+        # ``ctxpkg.expire_days`` for the entries this store indexes; None is the index's default (30).
+        self.expire_days: float | None = None
 
     @classmethod
     def for_session(cls, session_id: str | None, session_db: Any = None) -> EpisodeStore:
@@ -234,7 +236,8 @@ class EpisodeStore:
             from . import index as _index
 
             _index.add_entry(self.root.parent, lineage=self.root.name, ref=row["ref"], text=text,
-                             created_at=row["created_at"], summary=row["summary"], ids=row["ids"])
+                             created_at=row["created_at"], expire_days=self.expire_days,
+                             summary=row["summary"], ids=row["ids"])
         except Exception:
             _logger.debug("ctxpkg index hook failed for %s/%s", self.root.name, row.get("ref"), exc_info=True)
 
