@@ -185,14 +185,16 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
     def _machine_paced(self) -> bool:
         return self._scope_interactive is False
 
-    def _read_scope(self, platform: Any, session_id: Any = None) -> None:
+    def _read_scope(self, platform: Any, session_id: Any = None, marked: bool = False) -> None:
         """Take the scope from the platform ``on_session_start`` names; no platform keeps the previous one.
 
         Two agents carry an interactive platform and are machine-paced (``scope.py``): a ``/bg`` agent, known
         by its session id, and a detached fork, known by its bind to no session.
         """
-        if self._detached:
-            self._scope_interactive = False  # a fork bound to no session: machine-paced whatever its platform
+        if self._detached or marked:
+            # A fork bound to no session, or a start the host marked ``machine_paced=True``: machine-paced
+            # whatever its platform, and with no platform named at all.
+            self._scope_interactive = False
             return
         if not isinstance(platform, str) or not platform.strip():
             return  # the host drops an empty value: a rotation's start names no platform
@@ -482,7 +484,9 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
         """
         if session_id:
             self._detached = False  # a start on a real session ends a fork's detachment
-        self._read_scope(kwargs.get("platform"), session_id)
+        from . import scope as scope_module
+
+        self._read_scope(kwargs.get("platform"), session_id, scope_module.marked_machine_paced(kwargs))
         # The tail budget derives from ``threshold_tokens``, which the scope has just changed.
         self._tail_token_budget = None
         super().on_session_start(session_id, **kwargs)

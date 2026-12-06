@@ -20,6 +20,9 @@ apart by what it is given, with no change to the host:
 * a fork built by ``build_cache_parity_fork`` (background review, ``/refine``, ``/btw``, a plugin's side
   fork) starts on its parent's platform and session id and is then bound to no session,
   ``bind_session_state(session_db=None, session_id="")``: the engine reads that bind (``__init__.py``).
+
+Beside them an explicit marker is honoured: ``on_session_start(..., machine_paced=True)``
+(``marked_machine_paced``).
 """
 
 from __future__ import annotations
@@ -32,6 +35,16 @@ _BACKGROUND_SESSION_RE = re.compile(r"bg_[0-9]{6}_[0-9a-f]{6}")
 def background_session(session_id: object) -> bool:
     """True for the session id of a ``/bg`` agent."""
     return isinstance(session_id, str) and _BACKGROUND_SESSION_RE.fullmatch(session_id) is not None
+
+
+def marked_machine_paced(kwargs: dict) -> bool:
+    """True when ``on_session_start`` was handed ``machine_paced=True`` (the boolean, nothing else).
+
+    No host passes it today; the two conventions above are the working signals. A host that does pass it
+    takes the session out of the interactive scope whatever its platform. Any other value says nothing:
+    the marker never makes a session interactive.
+    """
+    return isinstance(kwargs, dict) and kwargs.get("machine_paced") is True
 
 
 def interactive(platform: str) -> bool:
