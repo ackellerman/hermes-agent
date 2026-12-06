@@ -365,6 +365,8 @@ class CtxpkgCompactionMixin:
         try:
             from . import sweep as _sweep
 
+            if getattr(self, "_scope_interactive", None) is False:
+                return  # a machine-paced session writes nothing to the store, and deletes nothing
             store = store or self.store
             if store._index_locked:
                 return  # this compaction already waited once for a locked index: not a second time

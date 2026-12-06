@@ -155,9 +155,22 @@ def _target(store: EpisodeStore, lineage: str | None, ref: str) -> EpisodeStore 
     return EpisodeStore(path.parent) if path is not None else None
 
 
+def _read_only_life(base: Path, lineage: str, ref: str, now: float) -> dict[str, Any]:
+    """The outcome ``life.recall`` would give, without counting the recall or moving the expiry."""
+    row = _life.entry(base, lineage, ref, now=now)
+    if row is not None:
+        return {"status": "ok", "expires_at": row["expires_at"], "flagged": bool(row["flagged"]),
+                "skill": row["skill"]}
+    return _life.state(base, lineage, ref, now=now)
+
+
 def recall(store: EpisodeStore, args: dict[str, Any], *, now: float, expire_days: float | None,
-           session_id: str | None) -> dict[str, Any]:
-    """One part of an episode's text, with the entry's new life: a recall extends it."""
+           session_id: str | None, extend: bool = True) -> dict[str, Any]:
+    """One part of an episode's text, with the entry's new life: a recall extends it.
+
+    With *extend* false (a machine-paced session) the text and the current life come back and nothing is
+    written: no recall is counted, no expiry moves, no warmth is renewed.
+    """
     name = args.get("ref")
     parsed = parse_ref(name)
     if parsed is None:
@@ -188,10 +201,13 @@ def recall(store: EpisodeStore, args: dict[str, Any], *, now: float, expire_days
     parts = split_parts(text, MAX_PART_CHARS)
     if part > len(parts):
         return {"error": f"{name} has {len(parts)} part(s), not {part}", "ref": name, "parts": len(parts)}
-    outcome = _life.recall(base, owner, ref, now=now, expire_days=expire_days, session_id=session_id)
+    if extend:
+        outcome = _life.recall(base, owner, ref, now=now, expire_days=expire_days, session_id=session_id)
+    else:
+        outcome = _read_only_life(base, owner, ref, now)
     if outcome["status"] == "expired":
         return _expired(name, outcome.get("expires_at"))
-    if target is store:
+    if extend and target is store:
         store.renew(ref)
     answer = {"ref": name, "part": part, "parts": len(parts), "text": parts[part - 1]}
     if outcome["status"] == "ok":

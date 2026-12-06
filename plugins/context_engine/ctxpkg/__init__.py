@@ -43,6 +43,10 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
 
     # The host pre-builds a summary for engines that ask for it; this engine's compaction does not read one.
     supports_prepared_compaction = False
+    # The scope ``on_session_start`` last decided (``scope.py``): True interactive, False machine-paced, None
+    # before any session start named a platform. Only False changes anything: such a session takes the
+    # built-in paths and writes nothing to the store. An engine no host ever started keeps the episode path.
+    _scope_interactive: bool | None = None
 
     def __init__(self, model: str = ""):
         super().__init__(model=model)
@@ -104,6 +108,26 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
     # ── store ───────────────────────────────────────────────────────────────
 
     @property
+    def scope_interactive(self) -> bool | None:
+        """True in an interactive session, False in a machine-paced one, None before any session start."""
+        return self._scope_interactive
+
+    def _machine_paced(self) -> bool:
+        return self._scope_interactive is False
+
+    def _read_scope(self, platform: Any) -> None:
+        """Take the scope from the platform ``on_session_start`` names; no platform keeps the previous one."""
+        if not isinstance(platform, str) or not platform.strip():
+            return  # the host drops an empty value: a rotation's start names no platform
+        try:
+            from . import scope as scope_module
+
+            self._scope_interactive = bool(scope_module.interactive(platform))
+        except Exception:
+            logger.debug("ctxpkg scope unreadable for platform %r; keeping %r", platform, self._scope_interactive,
+                         exc_info=True)
+
+    @property
     def store(self) -> EpisodeStore:
         """The episode store for this engine's session (resolved per call; cheap and rotation-stable)."""
         store = EpisodeStore.for_session(self._session_id, self._session_db)
@@ -122,7 +146,7 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
         request aligns with the uid list the host recorded. Between passes nothing here moves: the view is a
         function of the request, the uid list and ``view.json``, so a new request only appends to the tail.
         """
-        if not self.view_allowed:
+        if not self.view_allowed or self._machine_paced():
             return None
         from . import view as view_module
 
@@ -245,7 +269,13 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
     def compress(self, messages: list[dict[str, Any]], current_tokens: int | None = None,
                  focus_topic: str | None = None, force: bool = False, memory_context: str = "",
                  bypass_cooldown: bool = False) -> list[dict[str, Any]]:
-        """The built-in handoff compaction once the view latched; the estimate resets after a compaction."""
+        """The built-in handoff compaction once the view latched; the estimate resets after a compaction.
+
+        A machine-paced session gets the built-in compaction and nothing else: no episode, no index row.
+        """
+        if self._machine_paced():
+            return ContextCompressor.compress(self, messages, current_tokens, focus_topic, force,
+                                              memory_context, bypass_cooldown)
         if not self._structured_latch:
             return super().compress(messages, current_tokens, focus_topic, force, memory_context,
                                     bypass_cooldown)
@@ -264,7 +294,11 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
         caller's own list with a count of 0, writes nothing to ``state.db`` or ``cache/pruned/``, and leaves
         one ``passes.jsonl`` row (``offload_declined``) saying what it refused and the clock reading it had —
         nulls when the host has not bound the callables yet. Any other view runs the inherited prune.
+        A machine-paced session gets the built-in prune whatever the view, and no row.
         """
+        if self._machine_paced():
+            return ContextCompressor.prune_tool_results_only(self, messages, current_tokens,
+                                                             cold_cache=cold_cache, turn_start=turn_start)
         if self._view_is_structured():
             self._record_offload_declined(cold_cache)
             return messages, 0
@@ -289,7 +323,16 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
             logger.debug("ctxpkg offload-declined row failed", exc_info=True)
 
     def on_session_start(self, session_id: str, **kwargs: Any) -> None:
+        """Decide the scope first (the sweep in ``super()`` reads it), then bind the session.
+
+        In an interactive session the host's micro-compaction is held off: the host set
+        ``_micro_compact_enabled`` from ``compression.micro_compact`` before this call, and every gate reads
+        the attribute. A machine-paced session keeps the host's value.
+        """
+        self._read_scope(kwargs.get("platform"))
         super().on_session_start(session_id, **kwargs)
+        if self._scope_interactive is True:
+            self._micro_compact_enabled = False
         self._rough_tokens = 0
         self._view_tool_ids = None
         self._view_anchor_registered = False
@@ -332,7 +375,8 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
             return json.dumps(tools_module.bad_ref(ref))
         try:
             return json.dumps(tools_module.recall(self.store, args, now=self.store_clock(),
-                                                  expire_days=self._expire_days(), session_id=self._session_id))
+                                                  expire_days=self._expire_days(), session_id=self._session_id,
+                                                  extend=not self._machine_paced()))
         except OSError as exc:
             logger.debug("ctxpkg recall of %s failed", ref, exc_info=True)
             return json.dumps({"error": f"could not read {ref}: {exc}"})
@@ -357,6 +401,9 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
 
         if tools_module.parse_ref(args.get("ref")) is None:
             return json.dumps(tools_module.bad_ref(args.get("ref")))
+        if self._machine_paced():
+            return json.dumps({"error": "context_mark works in an interactive session only: this session "
+                                        "(a child, cron or one-shot run) does not write to the context store"})
         try:
             return json.dumps(tools_module.context_mark(self.store, args, now=self.store_clock(),
                                                         expire_days=self._expire_days(),
@@ -367,7 +414,7 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
 
     def _record_recall(self, args: dict[str, Any], response: str) -> None:
         """One ``recalls.jsonl`` row for a recall of a ref a pass wrote (only while the view is allowed)."""
-        if not self.view_allowed:
+        if not self.view_allowed or self._machine_paced():
             return
         from . import view as view_module
 
@@ -394,7 +441,10 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
 
         While the view is allowed this also advances ``view_turn`` and records the first-seen turn and epoch
         of every uid the finished turn carries — the clock the never-candidate rules and the live gate use.
+        A machine-paced session records nothing.
         """
+        if self._machine_paced():
+            return
         try:
             store = self.store
             turn = store.bump_turn()
