@@ -1,0 +1,205 @@
+"""Embeddings for the ``ctxpkg`` index: a stdlib client for one ``POST <url>/v1/embeddings`` endpoint.
+
+Settings (``ctxpkg.embed.*``): ``url`` (default ``http://127.0.0.1:8083``), ``model`` (sent as the ``model``
+field; no default: the model is chosen by the plan's spike, and with none configured this module makes no
+call at all), ``max_chars`` (the cut applied to every text sent, standing in for the model's maximum input)
+and ``query_prefix`` (prepended to a search query only). Pooling is a flag of the server, not of this client.
+
+One vector per entry, embedded from its summary, its ids and the first 3,000 and last 1,000 characters of its
+text, cut by characters; stored L2-normalised as little-endian float32 in ``entries.vector`` with the model's
+name in ``entries.embed_model``. A row whose ``embed_model`` is not the configured model counts as having no
+vector.
+
+``embed_missing`` is the one mechanism that fills vectors: at most ``MISSING_LIMIT`` live rows a call, one
+request per row, stopping at the first failure. An "input is too large" answer is retried once with the text
+halved. A vector whose length differs from the ones already stored for the model is rejected.
+
+Nothing here raises to a caller except ``embed_text`` (``EmbedError``); ``embed_missing`` answers a dict.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import sqlite3
+import struct
+import time
+import urllib.error
+import urllib.request
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterable
+
+from . import index as _index
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_URL = "http://127.0.0.1:8083"
+DEFAULT_MAX_CHARS = 8_000
+HEAD_CHARS = 3_000
+TAIL_CHARS = 1_000
+MISSING_LIMIT = 20
+MISSING_TIMEOUT_SECONDS = 5.0
+QUERY_TIMEOUT_SECONDS = 3.0
+_MAX_RESPONSE_BYTES = 8_000_000
+
+
+class EmbedError(Exception):
+    """The embedding endpoint could not give a usable vector."""
+
+
+class _TooLarge(EmbedError):
+    """The endpoint refused the input as too large."""
+
+
+@dataclass(frozen=True)
+class EmbedSettings:
+    """The ``ctxpkg.embed`` leaves."""
+
+    url: str = DEFAULT_URL
+    model: str = ""
+    max_chars: int = DEFAULT_MAX_CHARS
+    query_prefix: str = ""
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.model and self.url)
+
+
+def read_settings(raw: Any) -> EmbedSettings:
+    """``EmbedSettings`` from the ``ctxpkg.embed`` config block; each bad leaf falls back to its default."""
+    block = raw if isinstance(raw, dict) else {}
+    url = block.get("url")
+    url = url.strip().rstrip("/") if isinstance(url, str) else ""
+    if not url.lower().startswith(("http://", "https://")):
+        url = DEFAULT_URL
+    model = block.get("model")
+    max_chars = block.get("max_chars")
+    if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars < 1:
+        max_chars = DEFAULT_MAX_CHARS
+    prefix = block.get("query_prefix")
+    return EmbedSettings(url=url, model=model.strip() if isinstance(model, str) else "", max_chars=max_chars,
+                         query_prefix=prefix if isinstance(prefix, str) else "")
+
+
+def entry_text(summary: str, ids: Iterable[str], text: str, max_chars: int) -> str:
+    """What is embedded for one entry: summary, ids, then the head and the tail of the text, cut by characters."""
+    body = text if len(text) <= HEAD_CHARS + TAIL_CHARS else f"{text[:HEAD_CHARS]}\n{text[-TAIL_CHARS:]}"
+    parts = [summary.strip() if isinstance(summary, str) else "", " ".join(str(value) for value in ids), body]
+    return "\n".join(part for part in parts if part)[:max(1, int(max_chars))]
+
+
+def _request(settings: EmbedSettings, text: str, timeout: float) -> list[Any]:
+    if not settings.url.lower().startswith(("http://", "https://")):
+        raise EmbedError(f"embed.url must be http or https, got {settings.url!r}")
+    payload = json.dumps({"model": settings.model, "input": [text]}).encode("utf-8")
+    request = urllib.request.Request(f"{settings.url.rstrip('/')}/v1/embeddings", data=payload, method="POST",
+                                     headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # the scheme was checked above
+            raw = response.read(_MAX_RESPONSE_BYTES)
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read(4000).decode("utf-8", "replace")
+        except Exception:  # the status alone is enough to report
+            logger.debug("ctxpkg embed error body unreadable", exc_info=True)
+        if "too large" in detail.lower():
+            raise _TooLarge(f"HTTP {exc.code}: {detail[:200]}") from exc
+        raise EmbedError(f"HTTP {exc.code}: {detail[:200]}") from exc
+    except (OSError, ValueError) as exc:  # URLError and socket timeouts are OSError
+        raise EmbedError(f"{type(exc).__name__}: {exc}") from exc
+    try:
+        data = json.loads(raw)
+        vector = data["data"][0]["embedding"]
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise EmbedError("the answer holds no data[0].embedding") from exc
+    if not isinstance(vector, list):
+        raise EmbedError("data[0].embedding is not a list")
+    return vector
+
+
+def _pack(vector: list[Any]) -> bytes:
+    """*vector* L2-normalised as little-endian float32; raises ``EmbedError`` for anything that is not one."""
+    if not vector or any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in vector):
+        raise EmbedError("the embedding is empty or not numeric")
+    values = [float(value) for value in vector]
+    norm = math.sqrt(sum(value * value for value in values))
+    if not math.isfinite(norm) or norm <= 0.0:
+        raise EmbedError("the embedding has no finite, non-zero length")
+    return struct.pack(f"<{len(values)}f", *(value / norm for value in values))
+
+
+def embed_text(settings: EmbedSettings, text: str, timeout: float) -> bytes:
+    """One normalised float32 vector for *text*; one retry with the text halved when it is too large."""
+    if not settings.enabled:
+        raise EmbedError("no embedding model is configured (ctxpkg.embed.model)")
+    text = text[:max(1, int(settings.max_chars))]
+    try:
+        vector = _request(settings, text, timeout)
+    except _TooLarge:
+        vector = _request(settings, text[:max(1, len(text) // 2)], timeout)
+    return _pack(vector)
+
+
+def stored_length(connection: sqlite3.Connection, model: str) -> int | None:
+    """The byte length of a vector already stored for *model*, or None when there is none."""
+    row = connection.execute(
+        "SELECT length(vector) FROM entries WHERE embed_model=? AND vector IS NOT NULL LIMIT 1", (model,)).fetchone()
+    return int(row[0]) if row is not None and row[0] else None
+
+
+def embed_missing(base: Path | str, settings: EmbedSettings, *, limit: int = MISSING_LIMIT,
+                  timeout: float = MISSING_TIMEOUT_SECONDS, now: float | None = None) -> dict[str, Any]:
+    """Embed live rows that have no vector from the configured model; never raises.
+
+    Answers ``{"status": "off"|"absent", "embedded": 0}`` when there is nothing to call, else
+    ``{"status": "ok", "embedded": n, "failed": bool}`` with ``error`` beside a failure. No database
+    transaction is held across a request.
+    """
+    if not settings.enabled:
+        return {"status": "off", "embedded": 0}
+    if not _index.index_path(base).exists():
+        return {"status": "absent", "embedded": 0}
+    embedded = 0
+    try:
+        moment = time.time() if now is None else float(now)
+        with closing(_index.connect(base)) as connection:
+            rows = connection.execute(
+                "SELECT id, lineage, ref, summary, ids FROM entries"
+                " WHERE (vector IS NULL OR embed_model IS NOT ?) AND (expires_at IS NULL OR expires_at > ?)"
+                " ORDER BY id LIMIT ?", (settings.model, moment, max(1, int(limit)))).fetchall()
+            length = stored_length(connection, settings.model)
+        for entry_id, lineage, ref, summary, ids_json in rows:
+            path = _index.episode_file(base, lineage, ref)
+            try:
+                body = path.read_text(encoding="utf-8") if path is not None else ""
+            except OSError:
+                body = ""
+            try:
+                ids = json.loads(ids_json or "[]")
+            except ValueError:
+                ids = []
+            text = entry_text(summary or "", ids if isinstance(ids, list) else [], body, settings.max_chars)
+            if not text:
+                continue
+            try:
+                vector = embed_text(settings, text, timeout)
+                if length is not None and len(vector) != length:
+                    raise EmbedError(f"vector length {len(vector) // 4} differs from the stored {length // 4}")
+            except EmbedError as exc:
+                logger.debug("ctxpkg embedding failed for %s/%s: %s", lineage, ref, exc)
+                return {"status": "ok", "embedded": embedded, "failed": True, "error": str(exc)}
+            length = len(vector)
+            with closing(_index.connect(base)) as connection:
+                connection.execute(
+                    "UPDATE entries SET embed_model=?, vector=? WHERE id=? AND lineage=? AND ref=?"
+                    " AND (vector IS NULL OR embed_model IS NOT ?)",
+                    (settings.model, vector, entry_id, lineage, ref, settings.model))
+            embedded += 1
+        return {"status": "ok", "embedded": embedded, "failed": False}
+    except Exception as exc:
+        logger.debug("ctxpkg embed_missing failed", exc_info=True)
+        return {"status": "ok", "embedded": embedded, "failed": True, "error": f"{type(exc).__name__}: {exc}"}

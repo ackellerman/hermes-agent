@@ -23,7 +23,7 @@ import json
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 from agent.context_compressor import (
@@ -44,6 +44,8 @@ from .episodes import (
     render,
     segment,
 )
+from .embed import EmbedSettings
+from .embed import read_settings as read_embed_settings
 from .store import EpisodeStore
 
 logger = logging.getLogger(__name__)
@@ -102,6 +104,7 @@ class CtxpkgSettings:
     max_episode_chars: int = DEFAULT_MAX_EPISODE_CHARS
     summary_max_chars: int = DEFAULT_SUMMARY_MAX_CHARS
     expire_days: int = DEFAULT_EXPIRE_DAYS
+    embed: EmbedSettings = field(default_factory=EmbedSettings)
     view: str = VIEW_OFF
     debug: bool = DEFAULT_DEBUG
     structure: StructureSettings = StructureSettings()
@@ -188,6 +191,7 @@ def load_settings() -> CtxpkgSettings:
         max_episode_chars=_coerce_int(block.get("max_episode_chars"), DEFAULT_MAX_EPISODE_CHARS, 1),
         summary_max_chars=_coerce_int(block.get("summary_max_chars"), DEFAULT_SUMMARY_MAX_CHARS, 1),
         expire_days=_coerce_int(block.get("expire_days"), DEFAULT_EXPIRE_DAYS, 1),
+        embed=read_embed_settings(block.get("embed")),
         view=view,
         debug=debug,
         structure=structure,
@@ -336,6 +340,16 @@ class CtxpkgCompactionMixin:
     # The sweep's clock; a test replaces it on the instance.
     store_clock = staticmethod(time.time)
 
+    def _embed_missing(self, store: EpisodeStore, settings: CtxpkgSettings) -> None:
+        """Give the rows that have no vector one (``embed.py``: at most 20, 5 s each, stops at a failure)."""
+        try:
+            from . import embed as _embed
+
+            if settings.embed.enabled:
+                _embed.embed_missing(store.root.parent, settings.embed)
+        except Exception:  # embeddings are an extra: a compaction never fails on them
+            logger.debug("ctxpkg embed_missing failed", exc_info=True)
+
     def _sweep_store(self, store: EpisodeStore | None = None) -> None:
         """Run the store's sweep (``sweep.py``: at most once in 24 hours per seat); never raises."""
         try:
@@ -454,6 +468,7 @@ class CtxpkgCompactionMixin:
         result = self._finalize_compressed(
             compressed, canonical_messages, n_messages, spare_pending_images, pruned_count,
         )
+        self._embed_missing(store, settings)
         self._sweep_store(store)
         return result
 

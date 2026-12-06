@@ -83,6 +83,31 @@ def index_path(base: Path | str) -> Path:
     return Path(base) / INDEX_NAME
 
 
+# One plain path component (never "." or ".."), and exactly ep-<four ASCII digits>.
+LINEAGE_RE = re.compile(r"[A-Za-z0-9_.-]+")
+REF_RE = re.compile(r"ep-[0-9]{4}")
+
+
+def episode_file(base: Path | str, lineage: Any, ref: Any) -> Path | None:
+    """The episode file of ``<lineage>/<ref>`` for reading, or None when the pair is refused.
+
+    Refused before any path is built: a lineage that is not one plain path component, a ref that is not
+    ``ep-NNNN``. Refused after: a symlinked file, or a path that does not resolve to exactly
+    ``<base>/<lineage>/<ref>.md`` under the resolved base. The file need not exist.
+    """
+    if not isinstance(lineage, str) or not isinstance(ref, str):
+        return None
+    if not LINEAGE_RE.fullmatch(lineage) or lineage in (".", "..") or not REF_RE.fullmatch(ref):
+        return None
+    try:
+        path = Path(base).resolve() / lineage / f"{ref}.md"
+        if path.is_symlink() or path.resolve() != path:
+            return None
+    except (OSError, RuntimeError):
+        return None
+    return path
+
+
 def connect(base: Path | str) -> sqlite3.Connection:
     """Open (creating when missing) the seat's index and make sure the schema is there.
 
