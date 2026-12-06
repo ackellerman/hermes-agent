@@ -30,6 +30,7 @@ from agent.context_compressor import ContextCompressor, _PRUNE_MIN_CHARS
 
 from .compaction import DEFAULT_OFFLOAD_TOKENS, VIEW_STRUCTURED, CtxpkgCompactionMixin, load_settings
 from .episodes import message_text
+from .offload import COLD_PRUNE_MIN_RESULT_CHARS, copy_pruned_originals
 from .store import INDEX_LOCK_MEMORY_SECONDS, RECALL_REF_RE, EpisodeStore
 
 logger = logging.getLogger(__name__)
@@ -425,6 +426,12 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
         one ``passes.jsonl`` row (``offload_declined``) saying what it refused and the clock reading it had —
         nulls when the host has not bound the callables yet. Any other view runs the inherited prune.
         A machine-paced session gets the built-in prune whatever the view, and no row.
+
+        On a cold cache an interactive session runs the inherited prune with a 2,000-character floor
+        (``COLD_PRUNE_MIN_RESULT_CHARS``; the host's own floor is put back in ``finally``) and then copies
+        every original that prune shortened into the store as a ``tool`` entry (``offload.py``). What the
+        host returned is returned unchanged: the stubs and their ``cache/pruned`` pointers are the host's.
+        A warm prune is not copied: its originals stay in ``cache/pruned`` only.
         """
         if self._machine_paced():
             return ContextCompressor.prune_tool_results_only(self, messages, current_tokens,
@@ -432,8 +439,22 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
         if self._view_is_structured():
             self._record_offload_declined(cold_cache)
             return messages, 0
-        return super().prune_tool_results_only(messages, current_tokens, cold_cache=cold_cache,
-                                               turn_start=turn_start)
+        if not cold_cache:
+            return super().prune_tool_results_only(messages, current_tokens, cold_cache=cold_cache,
+                                                   turn_start=turn_start)
+        host_floor = self.proactive_prune_min_result_chars
+        self.proactive_prune_min_result_chars = min(host_floor, COLD_PRUNE_MIN_RESULT_CHARS)
+        try:
+            pruned, count = super().prune_tool_results_only(messages, current_tokens, cold_cache=cold_cache,
+                                                            turn_start=turn_start)
+        finally:
+            self.proactive_prune_min_result_chars = host_floor
+        if pruned is not messages:
+            try:
+                copy_pruned_originals(self.store, messages, pruned)
+            except Exception:  # the copy is an extra: the committed prune stands whatever the store does
+                logger.debug("ctxpkg tool copy failed", exc_info=True)
+        return pruned, count
 
     def _view_is_structured(self) -> bool:
         """Whether this seat's configured view is the structured one (the setting, not this request's luck)."""

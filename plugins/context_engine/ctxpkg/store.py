@@ -224,8 +224,12 @@ class EpisodeStore:
     # ── episodes ────────────────────────────────────────────────────────────
 
     def write_episode(self, text: str, *, turn_first: int, turn_last: int, ids: Iterable[str] = (),
-                      summary: str = "", created_at: float | None = None, ref: str | None = None) -> str:
+                      summary: str = "", created_at: float | None = None, ref: str | None = None,
+                      kind: str = "turn", tool: str | None = None, archive: str | None = None) -> str:
         """Write one episode (atomically) and append its index row; returns its ref.
+
+        ``kind="tool"`` is the copy of one tool result (``offload.py``): its row also carries ``kind``,
+        ``tool`` and ``archive`` (the path the host's stub names), and it takes no part in turn numbering.
 
         Allocation, the existence check and the write are one step under the store's in-process lock, so
         two writers in one process (a compaction and a recall) cannot take the same ref. A ``ref`` handed
@@ -249,6 +253,8 @@ class EpisodeStore:
                 "ids": list(ids),
                 "summary": summary,
             }
+            if kind != "turn":
+                row.update({"kind": kind, "tool": tool, "archive": archive})
             self._append_index(row)
         # Outside the lock: the seat index has its own (SQLite) locking and a 5-second busy timeout.
         self._index_entry(row, text)
@@ -273,7 +279,8 @@ class EpisodeStore:
             outcome: dict[str, Any] = {}
             _index.add_entry(self.root.parent, lineage=self.root.name, ref=row["ref"], text=text,
                              created_at=row["created_at"], expire_days=self.expire_days,
-                             summary=row["summary"], ids=row["ids"], outcome=outcome)
+                             summary=row["summary"], ids=row["ids"], kind=row.get("kind", "turn"),
+                             tool=row.get("tool"), archive=row.get("archive"), outcome=outcome)
             if outcome.get("status") == "locked":
                 self._note_index_locked()
                 _logger.warning(
@@ -375,8 +382,11 @@ class EpisodeStore:
         """The turn number to continue from: the last indexed episode's ``turn_last`` + 1 (1 when empty).
 
         Survives a restart and a lineage rotation because it comes from the store, not from a per-span count.
+        A ``tool`` row (the copy of one tool result) belongs to no turn and is passed over.
         """
         for row in reversed(self.index()):
+            if row.get("kind", "turn") != "turn":
+                continue
             turn_last = row.get("turn_last")
             if isinstance(turn_last, int) and not isinstance(turn_last, bool):
                 return int(turn_last) + 1
