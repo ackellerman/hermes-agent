@@ -6,7 +6,7 @@ removed between the store listing and this read must not come back as an empty h
 
 import json
 
-from tools import delegate_tool_resumable as r
+from agent.subagents import resumable as r
 
 
 def test_a_missing_home_yields_the_defaults_and_nothing_is_created(tmp_path):

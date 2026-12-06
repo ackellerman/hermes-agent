@@ -26,9 +26,9 @@ from types import SimpleNamespace
 
 import pytest
 
-import tools.transcription_local as tl
-import tools.transcription_tools as tt
-from tools import stt_lease
+import speech.transcription.local as tl
+import speech.transcription.transcriber as tt
+from speech.transcription import lease as stt_lease
 
 
 # ============================================================================
@@ -256,7 +256,7 @@ def test_auto_with_missing_sonames_loads_straight_on_cpu(monkeypatch, created, c
     monkeypatch.setattr(tl, "preload_cuda_libraries",
                         lambda: ("libcublasLt.so.12", "libcublas.so.12"))
 
-    with caplog.at_level(logging.INFO, logger="tools.transcription_tools"):
+    with caplog.at_level(logging.INFO, logger="speech.transcription.transcriber"):
         tl._load_local_whisper_model("small", device="auto", compute_type="auto")
 
     assert created == [("cpu", "int8")]
@@ -288,7 +288,7 @@ def test_pinned_cuda_with_missing_sonames_is_a_cuda_failure(monkeypatch, created
     """device: cuda must not silently become a CPU pick — the failure is reported as degraded."""
     monkeypatch.setattr(tl, "preload_cuda_libraries", lambda: ("libcublas.so.12",))
 
-    with caplog.at_level(logging.INFO, logger="tools.transcription_tools"):
+    with caplog.at_level(logging.INFO, logger="speech.transcription.transcriber"):
         tl._load_local_whisper_model("small", device="cuda", compute_type="float16")
 
     assert created == [("cuda", "float16")]

@@ -29,7 +29,7 @@ from typing import Any, Optional, Sequence
 
 # The resolver lives with the loader that needs it (same interpreter, same wheels). Imported at
 # module scope so a test can replace it here; it pulls in no CUDA/ctranslate2 work by itself.
-from tools.transcription_local import preload_cuda_libraries
+from speech.transcription.local import preload_cuda_libraries
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +81,7 @@ def check_local_stt_at_startup(stt_config: Optional[dict[str, Any]] = None) -> d
     preload inside it still holds the GIL for the duration of its ``dlopen``s
     (``transcription_local.preload_cuda_libraries``).
     """
-    from tools import transcription_tools
+    from speech.transcription import transcriber as transcription_tools
 
     if stt_config is None:
         stt_config = transcription_tools._load_stt_config()  # already a mapping
@@ -128,7 +128,7 @@ def check_local_stt_at_startup(stt_config: Optional[dict[str, Any]] = None) -> d
         result.update(action="warned", reason="missing-cuda-libraries")
         return result
 
-    from tools.stt_lease import warm_stt_provider
+    from speech.transcription.lease import warm_stt_provider
     # install=False: never a dependency rebuild from a boot path, and the plan's step 7 shape.
     warm = warm_stt_provider(stt_config, install=False)
     result.update(action=warm.get("action") or "warm", warm=warm)

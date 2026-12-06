@@ -28,9 +28,9 @@ from tests.tools.test_delegate_continue_kept_children import (
     _KeptModel, _continue, _durable, _idle, _kept_parent, _spawn_kept, _write_profile,
 )
 from tools import delegate_children as dc
-from tools import delegate_tool_continue as dtc
-from tools import delegate_tool_resumable as resumable
-from tools.delegate_tool_config import _resume_window_seconds
+from agent.subagents import continuation as dtc
+from agent.subagents import resumable
+from agent.subagents.config import _resume_window_seconds
 
 FAR = 2_000_000_000.0  # 2033: far from every real timestamp these tests write
 _DEAD_PID = 2 ** 22 + 7
@@ -90,14 +90,14 @@ def _spawned(tmp_path, delegation=None, model=None):
 def _db_path(parent):
     """The parent's ``state.db`` file: the deprecated ``SessionDB`` shim carries no ``db_path``, the store it
     wraps names a profile scope whose home key holds the file."""
-    from tools.delegate_tool_resumable import store_scope_of
+    from agent.subagents.resumable import store_scope_of
     scope = store_scope_of(parent._session_db)
     return Path(scope.hermes_home_key) / "state.db"
 
 
 def _recover(parent, sid):
     """Boot recovery of *sid* on the parent's store, through the same primitives
-    ``tools.async_delegation.recover_abandoned_delegations`` uses for the ambient profile: the plan, the records it
+    ``agent.subagents.background.recover_abandoned_delegations`` uses for the ambient profile: the plan, the records it
     finishes and their recovery write, landed by one ``recover_abandoned_delegations`` call."""
     def _do(ledger):
         plan = resumable.recovery_plan(ledger.list_inflight_subagents(), lambda pid, started: False)
@@ -216,7 +216,7 @@ def test_refusal_releases_claim_for_fresh_claim(monkeypatch, tmp_path):
         cont = _continue(parent, sid, "now add tests")
     assert "cold_ok=true" in cont.get("error", ""), cont
     assert _durable(parent, sid)["state"] == "completed"  # not left `claimed`
-    from tools.delegate_tool_registry import _recent_subagents
+    from agent.subagents.registry import _recent_subagents
     assert _recent_subagents[sid].get("resume")  # the in-process spec was handed back too
     record, err = resumable.claim(parent, sid)
     assert err is None and record is not None and record["state"] == "completed", (record, err)
@@ -254,7 +254,7 @@ def roles(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "os-home"))
     monkeypatch.setenv("HERMES_HOME", str(launch))
     monkeypatch.setenv("PROFILE_KEY", "launch-key")
-    with patch("tools.delegate_tool_routes._active_provider", return_value=_Roles(("reviewer", "implementer"))):
+    with patch("agent.subagents.routes._active_provider", return_value=_Roles(("reviewer", "implementer"))):
         yield launch
 
 
@@ -335,7 +335,7 @@ def test_missing_idle_signal_refused(monkeypatch, tmp_path):
         assert "window cannot be checked" in cont.get("error", ""), (variant, cont)
         assert "Spawn a fresh task instead, with a package of what it needs." in cont["error"]
         assert len(model.builds) == 1 and len(model.turns) == 1, variant
-        from tools.delegate_tool_registry import _recent_subagents
+        from agent.subagents.registry import _recent_subagents
         assert _recent_subagents[sid].get("resume"), variant  # the claim is handed back either way
         durable = _durable(parent, sid)
         if variant == "no-durable-record":
@@ -423,7 +423,7 @@ def test_recovered_child_resumes_past_window(monkeypatch, tmp_path):
 
 def test_invalid_config_warns_and_uses_default(caplog, monkeypatch):
     """Every invalid shape logs one warning and gives the built-in 270 s; valid mappings are read as written."""
-    from tools import delegate_tool_config
+    from agent.subagents import config as delegate_tool_config
     cases = [
         ({}, None, 270, False),                                  # no key: the built-in default, quietly
         ({}, "reviewer", 270, False),                             # an empty mapping has no `default` either
@@ -445,7 +445,7 @@ def test_invalid_config_warns_and_uses_default(caplog, monkeypatch):
     for value, profile, want, warns in cases:
         _configure({"resume_window_seconds": value})
         caplog.clear()
-        with caplog.at_level(logging.WARNING, logger="tools.delegate_tool"):
+        with caplog.at_level(logging.WARNING, logger="agent.subagents.spawn"):
             got = _resume_window_seconds(profile)
         assert got == want, (value, profile)
         warned = [r for r in caplog.records if "resume_window_seconds" in r.getMessage()]
@@ -557,7 +557,7 @@ def test_list_entry_shows_idle_and_warm(monkeypatch, tmp_path):
     assert reviewer["resume_window_seconds"] == 3540  # the row's own profile, not the viewer's
 
     _model, parent, sid = _spawned(tmp_path)
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
     entry = json.loads(delegate_task(action="list", parent_agent=parent))["children"][0]
     assert entry["subagent_id"] == sid
     assert isinstance(entry["idle_seconds"], int) and entry["idle_seconds"] >= 0

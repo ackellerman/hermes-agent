@@ -332,6 +332,8 @@ def _run_micro_compact_pass(
 ) -> bool:
     """Run one micro-compaction pass in place; True when it shortened the transcript."""
     _before = len(messages)
+    if callable(_adopt := getattr(compressor, "adopt_main_credential", None)):
+        _adopt(agent)  # this turn may have rotated the agent's key; never summarize on the old copy
     # A rotating compaction earlier in this turn may have moved the agent to a child session:
     # turn_session_id names the session the turn started in, for the pass's Relay mark.
     _compacted = compressor._micro_compact(messages, turn_session_id=turn_session_id)

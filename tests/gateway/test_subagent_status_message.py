@@ -320,15 +320,15 @@ def test_line_without_route_has_no_label(loop):
 
 
 def _route(label=None, backend="default", error=None):
-    from tools.delegate_tool_routes import TaskRoute
+    from agent.subagents.routes import TaskRoute
     return TaskRoute(creds={"model": "claude-opus-5-5", "provider": "anthropic", "base_url": None, "api_key": None,
                             "api_mode": None}, routing_cfg={}, label=label, backend=backend, error=error)
 
 
 def _build_call(monkeypatch, parent_agent, goals, routes, *, prefix, parent_id=None, depth=0, model):
     """One real ``_build_children`` call whose stub children carry real relays to ``parent_agent``."""
-    import tools.delegate_tool as dt
-    from tools.delegate_tool import _build_child_progress_callback
+    import agent.subagents.spawn as dt
+    from agent.subagents.spawn import _build_child_progress_callback
 
     def fake_build(*, task_index, goal, parent_agent, task_count, **_kw):
         ref: dict = {}

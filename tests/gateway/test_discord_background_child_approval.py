@@ -33,7 +33,8 @@ from gateway.run_turn_runner import TurnRunner
 from gateway.session import SessionSource
 from gateway.turn_context import TurnContext
 from plugins.platforms.discord import adapter as discord_adapter
-from tools import approval, async_delegation as ad
+from approval import gate as approval
+from agent.subagents import background as ad
 
 CHANNEL, THREAD, FORUM, FORUM_POST = "555", "777", "600", "888"
 COMMAND = "rm -rf /tmp/background-child-victim"

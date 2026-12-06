@@ -106,7 +106,7 @@ async def _auto_join_then_speak(adapter) -> None:
     assert adapter.is_in_voice_channel(_GUILD), "the auto-join itself must succeed"
     try:
         with patch.object(adapter_mod.VoiceReceiver, "pcm_to_wav"), \
-             patch("tools.transcription_tools.transcribe_audio",
+             patch("speech.transcription.transcriber.transcribe_audio",
                    return_value={"success": True, "transcript": "refined the pricing idea"}):
             await adapter._process_voice_input(_GUILD, _SPEAKER, b"\x00" * 9600, _TEXT)
     finally:

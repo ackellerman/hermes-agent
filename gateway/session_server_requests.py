@@ -5,7 +5,7 @@ The owner sends a request frame (``tui_gateway/contracts/server_requests.py``: `
 agent thread until one answers, the turn is interrupted, or it times out: the canonical side of main's
 sidecar ``tui_gateway/server_requests.py``. A viewer answers with a JSON-RPC response frame
 (:func:`resolve`) or, for a batch clarify, per question with ``clarify.lock`` (:func:`lock_answer`); both go
-through :func:`may_settle`, and a batch's terminal result comes from ``tools.clarify_batch.settle_batch``,
+through :func:`may_settle`, and a batch's terminal result comes from ``approval.clarify_batch.settle_batch``,
 the rule the sidecar uses too. Values are never published, journaled or logged: they travel only in the
 viewer's response frame.
 """
@@ -16,7 +16,7 @@ import logging
 import threading
 import uuid
 
-from tools.clarify_batch import settle_batch
+from approval.clarify_batch import settle_batch
 
 logger = logging.getLogger(__name__)
 
@@ -188,6 +188,8 @@ def _ask(events, session_id, method, params, *, cancelled, timeout, qids=None, r
     with _lock:
         _open[request_id] = pending
     events.fanout.write({"jsonrpc": "2.0", "id": request_id, "method": method, "params": pending.params})
+    from gateway import session_prompt_hooks
+    hooked = session_prompt_hooks.request_opened(events, session_id, request_id, method, pending.params, replay)
     waited = 0.0
     reason = "timeout"
     while not pending.event.wait(_POLL_S):
@@ -210,6 +212,7 @@ def _ask(events, session_id, method, params, *, cancelled, timeout, qids=None, r
         with contextlib.suppress(Exception):
             events.publish(session_id, {"id": request_id, "method": method, "reason": reason},
                            event_type="request.cancel")
+        session_prompt_hooks.request_settled(hooked, reason)
         return pending if pending.qids is not None else None
     # Settled by a viewer (a response frame or the last ``clarify.lock``): every OTHER viewer still
     # shows the card, and a classic CLI is parked inside its modal callback. Withdraw it everywhere
@@ -218,4 +221,5 @@ def _ask(events, session_id, method, params, *, cancelled, timeout, qids=None, r
     with contextlib.suppress(Exception):
         events.publish(session_id, {"id": request_id, "method": method, "reason": "resolved"},
                        event_type="request.cancel")
+    session_prompt_hooks.request_settled(hooked, "resolved")
     return pending

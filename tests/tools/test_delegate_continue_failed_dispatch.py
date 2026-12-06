@@ -33,11 +33,11 @@ class _ClosingModel(_ScriptedModel):
         return child
 
 
-@pytest.mark.parametrize("failing", ["tools.delegate_tool_dispatch._run_batch",
-                                     "tools.delegate_tool_resumable.last_workspace"],
+@pytest.mark.parametrize("failing", ["agent.subagents.batch._run_batch",
+                                     "agent.subagents.resumable.last_workspace"],
                          ids=["raised-in-dispatch", "raised-before-the-batch"])
 def test_a_continue_that_fails_after_the_build_detaches_and_closes_the_child(failing):
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
 
     model, parent = _ClosingModel(), _parent()
     with patch("run_agent.AIAgent", side_effect=model):
@@ -66,12 +66,12 @@ def test_a_continue_that_fails_after_the_build_detaches_and_closes_the_child(fai
 
 
 def test_a_continue_refused_before_the_build_closes_nothing():
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
 
     model, parent = _ClosingModel(), _parent()
     with patch("run_agent.AIAgent", side_effect=model):
         sid, _ = _spawn(parent, "write the parser")
-        with patch("tools.delegate_tool._oneshot_spawn_budget", return_value="no budget"):
+        with patch("agent.subagents.spawn._oneshot_spawn_budget", return_value="no budget"):
             out = json.loads(delegate_task(action="continue", subagent_id=sid, message="more", background=True,
                                            parent_agent=parent))
         assert out["error"] == "no budget", out

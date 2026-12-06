@@ -69,7 +69,7 @@ def _set_config(home, **sections):
 
 
 def _build(route, parent):
-    from tools.delegate_tool import _build_child_agent, _route_overrides
+    from agent.subagents.spawn import _build_child_agent, _route_overrides
     seen = {}
 
     def construct(**kwargs):
@@ -99,13 +99,13 @@ class _RouteProvider:
 
 
 def _resolve(route, parent=None, config=None):
-    from tools.delegate_tool_routes import resolve_task_routes
-    with patch("tools.delegate_tool_routes._active_provider", return_value=_RouteProvider(route)):
+    from agent.subagents.routes import resolve_task_routes
+    with patch("agent.subagents.routes._active_provider", return_value=_RouteProvider(route)):
         return resolve_task_routes([{"goal": "work as coder"}], config or {}, parent or _parent())
 
 
 def test_option_on_profile_runs_route_model_with_profile_identity(two_profiles):
-    from tools.delegate_tool_routes import _route_to_task_route
+    from agent.subagents.routes import _route_to_task_route
 
     launch, coder = two_profiles
     parent = _parent()
@@ -130,7 +130,7 @@ def test_option_on_profile_runs_route_model_with_profile_identity(two_profiles):
 
 
 def test_option_on_profile_uses_profile_scope_credentials(two_profiles, monkeypatch):
-    from tools.delegate_tool_routes import _route_to_task_route
+    from agent.subagents.routes import _route_to_task_route
 
     launch, coder = two_profiles
     (launch / ".env").write_text("PROFILE_KEY=launch-key\nPROBE_SECRET=launch-secret\n"
@@ -150,7 +150,7 @@ def test_option_on_profile_uses_profile_scope_credentials(two_profiles, monkeypa
 
 
 def test_option_fallback_explicit_and_default(two_profiles):
-    from tools.delegate_tool_routes import _route_to_task_route
+    from agent.subagents.routes import _route_to_task_route
 
     _, coder = two_profiles
     parent = _parent()
@@ -214,12 +214,12 @@ class _OptionProvider:
 
 
 def test_option_continue_reroutes_to_same_model(two_profiles):
-    from tools.delegate_tool_routes import resolve_task_routes
+    from agent.subagents.routes import resolve_task_routes
 
     _, coder = two_profiles
     task = {"goal": "work as coder", "profile": "coder", "option": "alt"}
     parent = _parent()
-    with patch("tools.delegate_tool_routes._active_provider", return_value=_OptionProvider()):
+    with patch("agent.subagents.routes._active_provider", return_value=_OptionProvider()):
         (first,), error = resolve_task_routes([dict(task)], {}, parent)
         assert error is None and first.error is None
         assert first.creds["model"] == "route-model" and first.profile_home == coder

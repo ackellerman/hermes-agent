@@ -82,7 +82,7 @@ def _kept_parent(home, session_id="parent-sess"):
 
 def _spawn_kept(parent, goal, **task):
     """The model's own spawn (``origin='model'``, the only kept origin): ``(handle, completion event)``."""
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
     out = json.loads(delegate_task(tasks=[{"goal": goal, **task}], background=True, parent_agent=parent,
                                    origin="model"))
     assert out.get("status") == "dispatched", out
@@ -90,7 +90,7 @@ def _spawn_kept(parent, goal, **task):
 
 
 def _continue(parent, sid, message):
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
     return json.loads(delegate_task(action="continue", subagent_id=sid, message=message, background=True,
                                     parent_agent=parent, origin="model"))
 
@@ -120,7 +120,7 @@ def _idle(parent):
 
 def _forget_process_state():
     """What a restart loses: the in-process registry of finished children."""
-    from tools.delegate_tool_registry import _active_subagents_lock, _recent_subagents
+    from agent.subagents.registry import _active_subagents_lock, _recent_subagents
     with _active_subagents_lock:
         _recent_subagents.clear()
 
@@ -129,7 +129,7 @@ def _forget_process_state():
 
 def test_completion_text_tells_the_parent_to_continue_with_the_subagent_id(tmp_path):
     """The hint a kept child's completion ends with is an instruction the parent can send as written."""
-    from tools.process_registry_notifications import format_process_notification
+    from agent.completion_notices.rendering import format_process_notification
 
     model, parent = _KeptModel(), _kept_parent(tmp_path)
     with patch("run_agent.AIAgent", side_effect=model):
@@ -150,8 +150,8 @@ def test_completion_text_tells_the_parent_to_continue_with_the_subagent_id(tmp_p
 
 
 def test_no_model_facing_delegation_text_offers_a_resume_action():
-    from tools.delegate_tool import DELEGATE_TASK_SCHEMA, _build_dynamic_schema_overrides
-    from tools.delegate_tool_dispatch import _BACKGROUND_NOTES
+    from tools.delegate_task_tool import DELEGATE_TASK_SCHEMA, _build_dynamic_schema_overrides
+    from agent.subagents.batch import _BACKGROUND_NOTES
 
     schema = json.dumps({**DELEGATE_TASK_SCHEMA, **_build_dynamic_schema_overrides()})
     for text in (dc.ORPHANED_LINE, dc.RESUME_HINT, schema, *_BACKGROUND_NOTES.values()):
@@ -164,7 +164,7 @@ def test_no_model_facing_delegation_text_offers_a_resume_action():
 
 
 def test_continue_addressed_by_child_id_alone_says_which_id_to_send(tmp_path):
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
 
     model, parent = _KeptModel(), _kept_parent(tmp_path)
     with patch("run_agent.AIAgent", side_effect=model):
@@ -217,7 +217,7 @@ def test_a_continue_keeps_the_kept_row_and_the_durable_record_in_step(tmp_path):
 
 def test_a_continue_of_a_child_that_was_never_kept_creates_no_kept_row(tmp_path):
     """Only the spawn decides whether a child is kept: continuing an unkept one must not start keeping it."""
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
 
     model, parent = _KeptModel(), _kept_parent(tmp_path)
     with patch("run_agent.AIAgent", side_effect=model):
@@ -241,7 +241,7 @@ def _table(parent):
 # ── (a) action='list' keeps its scope, query and child_id ───────────────────
 
 def test_list_answers_with_child_id_scope_and_query_before_during_and_after_a_continue(tmp_path):
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
 
     def listing(**kw):
         return json.loads(delegate_task(action="list", parent_agent=parent, **kw))
@@ -333,7 +333,7 @@ def routed(tmp_path, monkeypatch):
     parent = _kept_parent(tmp_path / "parent-db")
     parent._current_task_id = "parent-task"
     record_session_cwd("parent-task", str(repo))
-    with patch("tools.delegate_tool_routes._active_provider", return_value=_ProfileRoutes()):
+    with patch("agent.subagents.routes._active_provider", return_value=_ProfileRoutes()):
         yield parent, coder, repo
 
 
@@ -427,7 +427,7 @@ def test_listing_still_calls_a_profile_route_child_read_only_though_its_parent_c
     """Probe of a disagreement between the two mechanisms, pinned so a change shows up: the kept listing labels a
     child that ran as another profile ``read_only`` / not ``resumable`` even for the session that spawned it,
     while ``action='continue'`` from that same session runs it (the tests above)."""
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
 
     parent, _coder, _repo = routed
     model = _KeptModel()
@@ -443,7 +443,7 @@ def test_a_kept_row_outlives_the_durable_record_and_the_listing_still_calls_it_r
     """Probe of a second disagreement, pinned so a change shows up: the kept row lives ``keep_idle_days`` (7 d),
     upstream's record ``resumable_ttl_hours`` (48 h). Once the durable record expired and the process forgot the
     child, a continue is refused, yet the kept listing still says ``resumable``."""
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
 
     model, parent = _KeptModel(), _kept_parent(tmp_path)
     with patch("run_agent.AIAgent", side_effect=model):

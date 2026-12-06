@@ -67,7 +67,7 @@ def _parent():
 @pytest.fixture
 def built(monkeypatch):
     """``([child construction kwargs], [built children])`` for one delegate_task call."""
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     calls, children = [], []
 
@@ -90,12 +90,12 @@ def built(monkeypatch):
 
 def _spawn(background, monkeypatch):
     """Run one two-task call; the background leg stops at async admission. ``(payload, admitted units)``."""
-    import tools.delegate_tool as dt
-    from tools import async_delegation
+    import agent.subagents.spawn as dt
+    from agent.subagents import background as async_delegation
 
-    from tools import delegate_tool_config as dtc
+    from agent.subagents import config as dtc
     monkeypatch.setattr(dtc, "_load_config", dict)  # the config reader lives there now
-    monkeypatch.setattr("tools.delegate_tool_routes._active_provider", lambda config: _PerTaskBackend())
+    monkeypatch.setattr("agent.subagents.routes._active_provider", lambda config: _PerTaskBackend())
     admitted = []
 
     def admit(**kwargs):
@@ -104,8 +104,8 @@ def _spawn(background, monkeypatch):
 
     monkeypatch.setattr(async_delegation, "dispatch_async_delegation_batch", admit)
     if background:
-        monkeypatch.setattr("tools.delegate_tool_config._get_independent_completions", lambda: False)
-        monkeypatch.setattr("tools.delegate_tool_dispatch._resolve_async_wake_sid", lambda *a, **k: "")
+        monkeypatch.setattr("agent.subagents.config._get_independent_completions", lambda: False)
+        monkeypatch.setattr("agent.subagents.batch._resolve_async_wake_sid", lambda *a, **k: "")
 
     payload = json.loads(dt.delegate_task(
         tasks=[{"goal": "the routed one"}, {"goal": "the inherited one"}],

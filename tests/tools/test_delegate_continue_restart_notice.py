@@ -24,9 +24,9 @@ from tests.tools.test_delegate_resumable_pins import _DEAD_PID, _completions
 @pytest.mark.parametrize("goals", [["write the parser"], ["write the first parser", "write the second parser"]],
                          ids=["one-child", "two-children"])
 def test_the_recovered_notice_text_names_every_continuable_subagent_id(goals, child):
-    from tools import async_delegation as ad
-    from tools.delegate_tool import delegate_task
-    from tools.process_registry_notifications import format_process_notification
+    from agent.subagents import background as ad
+    from agent.subagents.spawn import delegate_task
+    from agent.completion_notices.rendering import format_process_notification
     parent, model = _parent(), _ScriptedModel()
     with patch("run_agent.AIAgent", side_effect=model):
         out = json.loads(delegate_task(tasks=[{"goal": g} for g in goals], background=True, parent_agent=parent))
@@ -58,7 +58,7 @@ def test_the_recovered_notice_text_names_every_continuable_subagent_id(goals, ch
 
 
 def test_a_notice_without_continuable_children_gains_no_line():
-    from tools.process_registry_notifications import _recovery_lines
+    from agent.completion_notices.rendering import _recovery_lines
     evt = {"last_known_status": "running", "task_transcripts": {}}
     assert not any("ontinuable" in line for line in _recovery_lines(evt))
     assert not any("ontinuable" in line for line in _recovery_lines({**evt, "resumable_subagent_ids": []}))

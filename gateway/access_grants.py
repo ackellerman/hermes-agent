@@ -1060,10 +1060,7 @@ def _bundled_env_platform_names() -> set[str]:
     from gateway import platform_env
 
     root = Path(platform_env.__file__).resolve().parent.parent / "plugins" / "platforms"
-    directories = {path.parent.name for path in root.glob("*/gateway_env.py")}
-    siblings = {name for name, (directory, _prefix) in platform_env._BUNDLED_ENV_SIBLINGS.items()
-                if directory in directories}
-    return directories | siblings
+    return {path.parent.name for path in root.glob("*/gateway_env.py")}
 
 
 def _env_owner_map() -> dict[str, str]:

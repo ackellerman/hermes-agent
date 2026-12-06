@@ -88,10 +88,21 @@ WINDOWS_LOCATION_VARS = (
     # The hosted Windows images point PowerShell at a shared module analysis cache CI warms;
     # without it every powershell.exe child re-analyses all modules (~22s on arm64 runners).
     "PSModuleAnalysisCachePath",
-    # Parenthesised name: cannot be read with bash's ${!var}, which is why the launcher no
-    # longer reads names itself — this module emits the assignment.
-    "ProgramFiles(x86)",
 )
+
+# Windows names forwarded on every platform, like PATHEXT. Upstream's launcher forwarded each
+# Windows location name whenever it was set, and tests/scripts/test_run_tests_shell.py pins three
+# of them through a POSIX canary. Git for Windows' bash may expose names uppercased (COMSPEC,
+# PROGRAMFILES(X86)): without ComSpec PowerShell's cmd.exe launches fail, and
+# scripts/build/windows-deps.ps1 resolves vcpkg under SYSTEMDRIVE and finds vswhere through
+# ProgramFiles(x86) (else it tries to install Visual Studio). Location variables, not credentials.
+# TEMP/TMP deliberately stay Windows-only (see TEMP_VARS).
+#
+# ``ProgramFiles(x86)`` is parenthesised (bash's ${!var} cannot read it, which is why the launcher
+# no longer reads names itself) and is matched case-insensitively, like Windows does, then
+# forwarded under this canonical spelling (CASEFOLD_VARS).
+ALL_PLATFORM_WINDOWS_VARS = ("COMSPEC", "SYSTEMDRIVE", "ProgramFiles(x86)")
+CASEFOLD_VARS = frozenset({"ProgramFiles(x86)"})
 
 # Native build toolchain: Windows arm64 has no wheels for every pinned C extension, so
 # `uv sync` inside a PM test compiles ruamel-yaml-clib and friends. The MSVC developer
@@ -130,7 +141,7 @@ WINDOWS_TOOLCHAIN_VARS = (
 #   * HERMES_E2E_STRICT_ACCEPTANCE makes tests/e2e/core/_pending_fixes.py's known gaps hard
 #     failures in an acceptance run.
 #   * HERMES_TEST_SSH_* / HERMES_TEST_DOCKER_IMAGE arm the real-backend tests
-#     (tests/tools/test_ssh_environment.py, tests/tools/test_docker_backend_real.py);
+#     (tests/terminal_backends/test_ssh_environment.py, tests/tools/test_docker_backend_real.py);
 #     remote-backends.yml points them at a throwaway sshd container and a small public
 #     image. The key is a per-run throwaway, never a credential.
 #
@@ -141,6 +152,8 @@ WINDOWS_TOOLCHAIN_VARS = (
 TEST_KNOB_VARS = (
     "HERMES_TEST_IMAGE", "HERMES_TEST_WORKERS", "HERMES_TEST_PATHS",
     "HERMES_TEST_FILE_TIMEOUT", "HERMES_TEST_FILE_RETRIES", "HERMES_TEST_SLICE",
+    # Pooled-worker mode (run_tests_parallel.py pops these at argparse-default time).
+    "HERMES_TEST_POOLED", "HERMES_TEST_BATCH_SIZE", "HERMES_TEST_SHUFFLE", "HERMES_TEST_POOLED_STRICT",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "HERMES_GATEWAY_LOCK_DIR", "CI", "GITHUB_ACTIONS",
     "HERMES_E2E_WINDOWS_INSTALL", "HERMES_E2E_MACHINE_ROOT", "HERMES_E2E_PROFILES_ROOT",
     "HERMES_E2E_ARTIFACTS", "HERMES_E2E_STRICT_ACCEPTANCE", "HERMES_TEST_SSH_HOST",
@@ -177,7 +190,8 @@ POSIX_TEMP_VARS = ("TMPDIR",)
 
 #: Names a test process may see, on any platform.
 ALLOWED_VARS: tuple[str, ...] = (
-    *BASE_VARS, *POSIX_TEMP_VARS, *TEST_KNOB_VARS, *OPERATOR_OVERRIDE_VARS, *DETERMINISTIC,
+    *BASE_VARS, *ALL_PLATFORM_WINDOWS_VARS, *POSIX_TEMP_VARS, *TEST_KNOB_VARS,
+    *OPERATOR_OVERRIDE_VARS, *DETERMINISTIC,
 )
 
 
@@ -189,8 +203,17 @@ def allowed_names(platform: str | None = None) -> tuple[str, ...]:
     return ALLOWED_VARS
 
 
+def _lookup(environ: Mapping[str, str], name: str) -> str | None:
+    value = environ.get(name)
+    if value or name not in CASEFOLD_VARS:
+        return value
+    folded = name.lower()
+    return next((v for k, v in environ.items() if k.lower() == folded and v), None)
+
+
 def _present(environ: Mapping[str, str], names: Iterable[str]) -> dict[str, str]:
-    return {name: environ[name] for name in names if environ.get(name)}
+    found = {name: _lookup(environ, name) for name in names}
+    return {name: value for name, value in found.items() if value}
 
 
 def forwarded_env(environ: Mapping[str, str], platform: str | None = None) -> dict[str, str]:

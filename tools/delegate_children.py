@@ -197,7 +197,7 @@ _ROUTE_KEYS = ("provider", "model", "api_mode", "reasoning_effort", "service_tie
 # ── config ──────────────────────────────────────────────────────────────────
 
 def _delegation_cfg() -> dict[str, Any]:
-    from tools.delegate_tool_config import _load_config  # absorbs every config read error itself
+    from agent.subagents.config import _load_config  # absorbs every config read error itself
     cfg = _load_config()
     return cfg if isinstance(cfg, dict) else {}
 
@@ -485,7 +485,7 @@ def list_entry(row: dict[str, Any], *, conversations: Iterable[str] = (), profil
     child_profile = row.get("profile") or profile
     window = resume_window_seconds
     if window is None:
-        from tools.delegate_tool_config import _resume_window_seconds
+        from agent.subagents.config import _resume_window_seconds
         window = _resume_window_seconds(child_profile)
     at = time.time() if now is None else now
     record = resume if isinstance(resume, dict) else {}
@@ -863,7 +863,7 @@ class ChildStore:
     def resolve(self, ref: str, conversation_ids: Iterable[str], *, now: Optional[float] = None) -> Optional[str]:
         """``child_id`` for *ref*. A ``child_id`` resolves directly when its holder conversation (or a prior one) is
         among *conversation_ids*; a ``subagent_id`` resolves only through ``stored_child_session``."""
-        from tools.delegate_tool_sessions import stored_child_session
+        from agent.subagents.sessions import stored_child_session
         convs = [c for c in conversation_ids if c]
         if not ref or not convs:
             return None
@@ -898,7 +898,7 @@ class ChildStore:
         """Re-read the child's newest segment from ``stored_child_session`` against the holder's conversation and its
         prior conversations; stored on the row when found. A read path: it waits at most ``READ_WRITE_BUSY_MS``
         for a writer's lock and leaves the row for the next read when it cannot write."""
-        from tools.delegate_tool_sessions import stored_child_session
+        from agent.subagents.sessions import stored_child_session
         with self._read_conn() as conn:
             row = None if conn is None else _decode(
                 conn.execute(f"SELECT * FROM {TABLE} WHERE child_id=?", (child_id,)).fetchone())
@@ -980,7 +980,7 @@ def note_spawn(parent_agent: Any, child: Any, *, goal: str, context: Optional[st
         base_url = (route or {}).get("base_url")
         route = {k: v for k, v in (route or {}).items() if k in _ROUTE_KEYS and v not in (None, "")}
         if base_url not in (None, ""):
-            from tools.delegate_tool_resumable import endpoint_identity
+            from agent.subagents.resumable import endpoint_identity
             route["endpoint"] = list(endpoint_identity(route.get("provider"), base_url))
         if "profile_home" in route:
             route["profile_home"] = str(route["profile_home"])
@@ -1192,7 +1192,7 @@ def kept_sessions_sql(continuation_edge_sql: str) -> str:
 
     * ``kept_child`` — the child's own rows: its first session, its recorded latest segment, and every
       compression continuation after them (``continuation_edge_sql`` relates child ``c`` to parent ``p``).
-    * ``chain`` — the ownership chain above them, walked exactly as ``tools.delegate_tool_sessions``
+    * ``chain`` — the ownership chain above them, walked exactly as ``agent.subagents.sessions``
       ``_lineage_reader`` walks it: a hop is the row's ``_delegate_from`` naming its own parent (a
       delegate hop) or a compression continuation (``p.end_reason = 'compression'`` and the row is not
       an explicit fork/delegate/reset/tool child). The walk stops at the holder's conversation roots

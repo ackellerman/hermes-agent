@@ -17,7 +17,7 @@ from unittest.mock import patch
 from tests.tools.test_delegate_continue import _completion
 from tests.tools.test_delegate_continue_kept_children import _continue, _durable
 from tests.tools.test_delegate_resume_window import _set_record, _set_session, _spawned
-from tools import delegate_tool_continue as dtc
+from agent.subagents import continuation as dtc
 
 ZERO = {"resume_window_seconds": {"default": 0}}
 

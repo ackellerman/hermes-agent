@@ -44,7 +44,7 @@ def reviewer(tmp_path, monkeypatch):
 def _bench(home, seconds):
     """What a 429 for MODEL records: the pool benches the key for that model until ``reset_at``."""
     from agent.credential_pool import load_pool
-    from tools.delegate_tool_routes import delegated_profile_scope
+    from agent.subagents.routes import delegated_profile_scope
     with delegated_profile_scope(home):
         load_pool("anthropic").mark_exhausted_and_rotate(
             status_code=429, error_context={"reset_at": time.time() + seconds}, api_key_hint=KEY,
@@ -58,7 +58,7 @@ def _set_fallbacks(home, entries):
 
 
 def _route(delegation_cfg, parent=None):
-    from tools.delegate_tool_routes import _route_to_task_route
+    from agent.subagents.routes import _route_to_task_route
     return _route_to_task_route({"profile": "reviewer"}, parent or MagicMock(_interrupt_requested=False), {},
                                 delegation_cfg)
 
@@ -66,7 +66,7 @@ def _route(delegation_cfg, parent=None):
 @pytest.fixture
 def naps(monkeypatch):
     """Every wait the router takes, in seconds (the waits still happen)."""
-    import tools.delegate_tool_routes as routes
+    import agent.subagents.routes as routes
     taken, real = [], time.sleep
 
     def nap(seconds):
@@ -150,7 +150,7 @@ def test_missing_credentials_are_refused_as_before_and_never_fall_back(reviewer,
 def test_benched_model_auth_error_carries_the_remaining_wait(reviewer):
     from hermes_cli.auth import AuthError
     from hermes_cli.runtime_provider import resolve_runtime_provider
-    from tools.delegate_tool_routes import delegated_profile_scope
+    from agent.subagents.routes import delegated_profile_scope
     _bench(reviewer, 600)
     with delegated_profile_scope(reviewer), pytest.raises(AuthError) as raised:
         resolve_runtime_provider(requested="anthropic", target_model=MODEL)

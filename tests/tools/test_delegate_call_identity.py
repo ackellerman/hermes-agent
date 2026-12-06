@@ -3,9 +3,9 @@ task ran on a route, the route's label: the gateway groups one status message pe
 
 import types
 
-import tools.delegate_tool as dt
-from tools.delegate_tool import _build_child_progress_callback
-from tools.delegate_tool_routes import TaskRoute
+import agent.subagents.spawn as dt
+from agent.subagents.spawn import _build_child_progress_callback
+from agent.subagents.routes import TaskRoute
 
 
 def _route(label=None, backend="default", error=None):

@@ -12,7 +12,7 @@ import pytest
 
 from tests.tools.test_delegate_children import _child, _child_session, _finish, _parent, _rows
 from tools import delegate_children as dc
-from tools.delegate_tool_resumable import endpoint_identity
+from agent.subagents.resumable import endpoint_identity
 
 # A symbolic profile id is a relative home: keep any seed out of the checkout (conftest's guard).
 pytestmark = pytest.mark.usefixtures("authority_cwd_in_tmp")
@@ -53,7 +53,7 @@ def test_the_real_child_build_writes_no_url_into_the_store(tmp_path, monkeypatch
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     from hermes_state import SessionDB
     from run_agent import AIAgent
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
     handle = SessionDB(db_path=tmp_path / "state.db")
     agents = []
     try:

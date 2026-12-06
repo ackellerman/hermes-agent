@@ -517,7 +517,7 @@ def test_p14_connect_info_and_typo_warning(tmp_path, caplog):
 
 # ── P15: the env name is a profile gate (scrubbed from children spawned for another profile) ─────
 def test_p15_allowed_bots_is_a_profile_gate_env():
-    from tools.environments.local_env_policy import is_profile_gate_env
+    from terminal_backends.local_env_policy import is_profile_gate_env
     assert is_profile_gate_env("DISCORD_ALLOWED_BOTS") is True
     assert "DISCORD_ALLOWED_BOTS" in adapter_mod._GATE_ENV_KEYS
     assert "DISCORD_ALLOWED_BOTS" in adapter_mod._LIVE_POLICY_ENV_KEYS

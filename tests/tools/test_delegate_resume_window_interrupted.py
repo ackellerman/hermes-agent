@@ -33,8 +33,8 @@ from tests.tools.test_delegate_continue_kept_children import _continue, _durable
 from tests.tools.test_delegate_resume_window import (
     _Clock, _DEAD_PID, _db_path, _event, _recover, _set_record, _set_row, _set_session, _spawned, _use_clock,
 )
-from tools import delegate_tool_continue as dtc
-from tools import delegate_tool_resumable as resumable
+from agent.subagents import continuation as dtc
+from agent.subagents import resumable
 
 WINDOW = 270            # the built-in window every test here runs under (``{default: 270}``)
 PAST = WINDOW + 3600    # an idle age an hour past it
@@ -184,7 +184,7 @@ def test_finished_child_past_window_still_refused(monkeypatch, tmp_path):
     """A run that ended on its own terms — ``completed``, and separately ``failed`` — an hour past the window is
     refused before anything is built, with the plan's line, and its claim is handed back. The age is the one every
     exempt child above carries (``PAST``), so the outcome is the only difference between them."""
-    from tools.delegate_tool_registry import _recent_subagents
+    from agent.subagents.registry import _recent_subagents
 
     clock = _Clock()
     for outcome in ("completed", "failed"):

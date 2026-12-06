@@ -15,7 +15,7 @@ really missing (a MagicMock answers anything, and its unset attributes are truth
 from unittest.mock import MagicMock
 
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-from tools.delegate_tool import (
+from agent.subagents.spawn import (
     _register_subagent,
     _unregister_subagent,
     list_active_subagents,

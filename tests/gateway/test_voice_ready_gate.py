@@ -32,7 +32,7 @@ from tests.fakes.platforms import discord_voice_session as fx  # (installs the d
 
 from plugins.platforms.discord import adapter as adapter_mod
 from plugins.platforms.discord.adapter import VoiceReceiver
-from tools import stt_lease
+from speech.transcription import lease as stt_lease
 
 try:  # RED on a tree without element e6: the module the gate lives in does not exist yet.
     from plugins.platforms.discord import adapter_voice_ready as ready_mod
@@ -226,7 +226,7 @@ def _env(monkeypatch, *, lease=None, tone=True, timeout=5.0, requested="cpu",
     if ready_mod is not None:
         monkeypatch.setattr(ready_mod, "_cuda_extra_selected", lambda: cuda_extra)
         monkeypatch.setattr(ready_mod, "_cuda_device_visible", lambda: gpu)
-    monkeypatch.setattr("tools.transcription_tools._load_stt_config",
+    monkeypatch.setattr("speech.transcription.transcriber._load_stt_config",
                         lambda: {"provider": "local", "local": {"device": requested}})
     _patch_discord(monkeypatch)
 
@@ -463,7 +463,7 @@ async def test_a_raising_device_probe_degrades_to_a_ready_join_not_a_deaf_one(
         raise ValueError("stt.local is not a mapping")
 
     caplog.set_level(logging.WARNING)
-    monkeypatch.setattr("tools.transcription_tools._load_stt_config", boom)  # after the join
+    monkeypatch.setattr("speech.transcription.transcriber._load_stt_config", boom)  # after the join
     release.set()                                    # the gate reaches its tail and raises there
 
     assert await _until(lambda: _ready(env)), "the gate died before it stamped ready_at"
@@ -565,7 +565,7 @@ async def test_the_libcublas_fallback_is_degraded_only_for_the_gpu_the_host_expe
 def real_lease(monkeypatch):
     """The real lease register, with the STT engine absent (an immediate ``action='error'``)."""
     stt_lease._reset_stt_leases_for_tests()
-    monkeypatch.setattr("tools.transcription_tools._HAS_FASTER_WHISPER", False, raising=False)
+    monkeypatch.setattr("speech.transcription.transcriber._HAS_FASTER_WHISPER", False, raising=False)
     yield
     stt_lease._reset_stt_leases_for_tests()
 

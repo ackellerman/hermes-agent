@@ -105,7 +105,7 @@ async def test_speech_only_in_the_final_flush_is_in_the_record(adapter):
         adapter.note_voice_session_speech(guild_id, str(user_id), "agent:main:discord:group:700:42")
 
     adapter._voice_input_callback = runner_input
-    with patch("tools.transcription_tools.transcribe_audio",
+    with patch("speech.transcription.transcriber.transcribe_audio",
                return_value={"success": True, "transcript": "one open question"}):
         await adapter.leave_voice_channel(fx.GUILD, reason="auto_leave", trigger="no_authorized_users")
 
@@ -399,7 +399,7 @@ async def test_a_concurrent_leave_waits_for_the_final_flush_to_be_recorded(adapt
         return {"success": True, "transcript": "the last sentence"}
 
     adapter._voice_input_callback = runner_input
-    with patch("tools.transcription_tools.transcribe_audio", side_effect=transcribe):
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=transcribe):
         first = asyncio.ensure_future(adapter.leave_voice_channel(fx.GUILD))
         await in_stt.wait()
         second = asyncio.ensure_future(

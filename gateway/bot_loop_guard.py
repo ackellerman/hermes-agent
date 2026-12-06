@@ -22,6 +22,12 @@ a reply to its message) is a new ask, not such an answer.
 guard treats as people although the platform flags them as bots: such a message resets the chain and is
 never counted, cooled down, held or dropped. Only the guard reads it; admission (``*_ALLOW_BOTS``, bot
 allowlists, mention gates) is unchanged. List only relays that never carry this bot's replies back.
+
+After a turn there fails on billing or authentication (``hold``, the account gate), no bot message starts a turn in
+that conversation until a human message arrives or a turn succeeds (or, for a limit with a reset time, until it
+resets): every such turn would fail the same way (#143940). Elsewhere such a bot message is dropped (``held``). On
+Discord nothing is dropped: an otherwise admissible bot message joins the conversation's FIFO queue, nothing in that
+queue is handed over while the gate holds, and the queue is replayed in order, by its usual pace, once the gate clears.
 """
 
 from __future__ import annotations
@@ -38,6 +44,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Deque, Dict, Hashable, List, Optional, Tuple
 
 from gateway.bot_loop_hold_text import format_hold_notice
+from hermes_time import deadline_clock
 
 __all__ = [
     "BotLoopGuard", "BotLoopGuardSettings", "HeldEntry", "NoticeJob", "configured_bot_user", "format_hold_notice",
@@ -47,6 +54,8 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 _TRUTHY = frozenset({"true", "1", "yes", "on"})
+# Turn failures no retry fixes until someone fixes the account (agent.error_classifier.FailoverReason).
+_HOLDING_FAILURE_REASONS = frozenset({"billing", "billing_unverified", "auth", "auth_permanent"})
 _FALSY = frozenset({"false", "0", "no", "off"})
 
 # The hold's own constants (not config keys, spec S4/S10/S2).
@@ -351,7 +360,7 @@ class BotLoopGuard:
     def __init__(
         self,
         settings: Callable[[], BotLoopGuardSettings] = load_settings,
-        clock: Callable[[], float] = time.monotonic,
+        clock: Callable[[], float] = deadline_clock,
     ) -> None:
         self._settings = settings
         self._clock = clock
@@ -421,7 +430,8 @@ class BotLoopGuard:
     ) -> tuple[bool, str]:
         """Apply the chain rules to one admitted inbound message (every platform but Discord, whose messages go
         through ``hold_admit``). Returns ``(allowed, state)``; state is
-        ``disabled``, ``human`` (chain reset), ``ok``, ``max_hops``, ``duplicate`` or ``reply_to_reply``.
+        ``disabled``, ``human`` (chain reset), ``ok``, ``held`` (the account gate), ``max_hops``, ``duplicate`` or
+        ``reply_to_reply``.
         ``fresh_mention``: the message newly @mentions this bot and is not a reply to its message, so it
         is a new ask and never ``reply_to_reply`` (``replied_to`` is keyed on the sender bot, not on one
         of its sessions); it still counts as a hop and against ``duplicate``."""
@@ -435,6 +445,10 @@ class BotLoopGuard:
                 self._chains.pop(conversation, None)
                 return True, "human"
             chain = self._chains.get(conversation)
+            if chain is not None and chain.held:
+                if chain.account_held(now):
+                    return False, "held"
+                chain = None  # the limit reset: this message starts a fresh chain
             if chain is None or now - chain.updated > settings.cooldown_seconds:
                 chain = self._chains[conversation] = _Chain()
             chain.updated = now
@@ -448,6 +462,49 @@ class BotLoopGuard:
             chain.hops += 1
             chain.asks[ask] = False
             return True, "ok"
+
+    def settle_turn(self, conversation: Hashable, result) -> None:
+        """A finished turn's result (``failed`` / ``failure_reason`` / ``failure_retryable`` / ``completed``):
+        a billing or authentication failure no retry fixes holds the conversation, a completed turn
+        releases it, anything else (interrupted, deferred, other failures) leaves it alone."""
+        result = result if isinstance(result, dict) else {}
+        if not self._settings().enabled:
+            return
+        if result.get("completed") is True and not result.get("failed") and not result.get("interrupted"):
+            self.release(conversation)
+        elif result.get("failure_reason") in _HOLDING_FAILURE_REASONS and result.get("failure_retryable") is not True:
+            resets_at = result.get("failure_resets_at")
+            if not isinstance(resets_at, (int, float)) or isinstance(resets_at, bool):
+                self.hold(conversation)
+                logger.info("Bot loop guard is holding %r after a %s failure: bot messages start no turn until a "
+                            "human message arrives.", conversation, result.get("failure_reason"))
+            elif (remaining := resets_at - time.time()) > 0:
+                self.hold(conversation, seconds=remaining)
+                logger.info("Bot loop guard is holding %r for %.0fs, until its %s limit resets.",
+                            conversation, remaining, result.get("failure_reason"))
+
+    def hold(self, conversation: Hashable, *, seconds: float | None = None) -> None:
+        """A turn in ``conversation`` failed on billing or authentication: bot messages start no turn
+        there until a human message or a succeeding turn (``release``) ends the hold, or, for a limit
+        the provider says resets (``seconds``), until then. Without a reset time it never times out:
+        a retry cannot succeed until someone fixes the account. On Discord the bot messages are queued,
+        not dropped, and the queue hands nothing over until the hold ends (``hold_admit``, ``take_due``)."""
+        if not self._settings().enabled:
+            return
+        with self._lock:
+            now = self._clock()
+            chain = self._chains.setdefault(conversation, _Chain())
+            chain.held = True
+            chain.held_until = None if seconds is None else now + seconds
+            chain.updated = now
+
+    def release(self, conversation: Hashable) -> None:
+        """A turn in ``conversation`` succeeded, so the account works again: end any hold. A human
+        message admitted while a failing turn still ran reset the chain before that failure held it."""
+        with self._lock:
+            chain = self._chains.get(conversation)
+            if chain is not None and chain.held:
+                del self._chains[conversation]
 
     def note_reply(self, conversation: Hashable, recipient: str) -> None:
         """Record that this bot's reply to bot ``recipient`` went out. Only a delivered reply makes the
@@ -469,7 +526,9 @@ class BotLoopGuard:
     def hold_admit(self, conversation: Hashable, seat: str, event, *, fresh_mention: bool = False) -> str:
         """Judge one Discord bot message the moment it arrives. Returns ``disabled``, ``released`` (already handed
         over by the hold: not judged again), ``duplicate`` or ``reply_to_reply`` (dropped), ``held`` (queued) or ``ok``
-        (admitted and counted)."""
+        (admitted and counted). While the account gate holds the conversation (``hold``) every otherwise admissible
+        message is ``held``: queued FIFO behind what is already held, not counted, and handed over only once the gate
+        clears (owner decision: a provider outage delays bot asks, it never drops them)."""
         settings = self._settings()
         if not settings.enabled:
             return "disabled"
@@ -491,6 +550,9 @@ class BotLoopGuard:
             if hold is None:
                 hold = self._holds[conversation] = _Hold()
             self._refresh_hold(hold, now, settings)
+            if chain.account_held(now):
+                self._hold_locked(hold, conversation, seat, event, ask, chain, now, settings, account=True)
+                return "held"
             if hold.paused or hold.timer_waiting() or len(hold.window) >= settings.hold_after_messages:
                 self._hold_locked(hold, conversation, seat, event, ask, chain, now, settings)
                 return "held"
@@ -498,7 +560,8 @@ class BotLoopGuard:
             self._remember_ask(chain, ask, held=False)
             return "ok"
 
-    def _hold_locked(self, hold, conversation, seat, event, ask, chain, now, settings) -> HeldEntry:
+    def _hold_locked(self, hold, conversation, seat, event, ask, chain, now, settings, *,
+                     account: bool = False) -> HeldEntry:
         entry = HeldEntry(event, seat, conversation, now, f"{int(time.time())}-{next(self._ref_numbers)}", ask)
         if not hold.queue:
             hold.timer_base = now
@@ -507,12 +570,22 @@ class BotLoopGuard:
         self._remember_ask(chain, ask, held=True)
         self._refs["dirty"] = True
         source = event.source
-        logger.info(
-            "Bot loop guard holding bot messages in %s chat %s: message %s from %s (release in %ss, %d held; "
-            "gateway.bot_loop_guard).", getattr(getattr(source, "platform", None), "value", ""),
-            getattr(source, "chat_id", ""), entry.message_id or "voice", getattr(source, "user_id", ""),
-            f"{self._wait(hold.level, settings)[0]:g}", len(hold.queue))
-        if not hold.notice_hold:
+        if account:
+            # The account gate, not the rate: the "too many too fast" hold notice would misstate why, so none is
+            # posted for it. The overflow warning below still applies (it is not a cap).
+            logger.info(
+                "Bot loop guard queued bot message %s from %s in %s chat %s while the provider account is failing "
+                "(%d held; handed over once the account works again; gateway.bot_loop_guard).",
+                entry.message_id or "voice", getattr(source, "user_id", ""),
+                getattr(getattr(source, "platform", None), "value", ""), getattr(source, "chat_id", ""),
+                len(hold.queue))
+        else:
+            logger.info(
+                "Bot loop guard holding bot messages in %s chat %s: message %s from %s (release in %ss, %d held; "
+                "gateway.bot_loop_guard).", getattr(getattr(source, "platform", None), "value", ""),
+                getattr(source, "chat_id", ""), entry.message_id or "voice", getattr(source, "user_id", ""),
+                f"{self._wait(hold.level, settings)[0]:g}", len(hold.queue))
+        if not hold.notice_hold and not account:
             hold.notice_hold = True
             self._jobs.append(NoticeJob("hold", conversation, seat, source, []))
         if len(hold.queue) > settings.hold_queue_max and not hold.notice_over:
@@ -568,13 +641,18 @@ class BotLoopGuard:
             return bool(self._jobs or self._records or any(hold.queue for hold in self._holds.values()))
 
     def seconds_to_next_due(self) -> Optional[float]:
-        """Seconds until the earliest queue head falls due (0 if one is due), None when no head has a timer."""
+        """Seconds until the earliest queue head falls due (0 if one is due), None when no head has a timer. A queue
+        under the account gate is due no sooner than the gate's reset, and has no timer while the gate is indefinite
+        (a person's message, a succeeding turn or the pump's periodic recheck ends that wait)."""
         settings = self._settings()
         now = self._clock()
         best: Optional[float] = None
         with self._lock:
-            for hold in self._holds.values():
+            for conversation, hold in self._holds.items():
                 if not hold.queue or hold.paused:
+                    continue
+                gate = self._account_gate_seconds(conversation, now) if settings.enabled else None
+                if gate == math.inf:
                     continue
                 head = hold.queue[0]
                 if head.person_released or head.immediate or not settings.enabled:
@@ -583,13 +661,16 @@ class BotLoopGuard:
                     wait, _capped = self._wait(hold.level, settings)
                     base = hold.timer_base if hold.timer_base is not None else head.arrived
                     due = max(0.0, base + wait - now)
+                if gate is not None:
+                    due = max(due, gate)
                 best = due if best is None else min(best, due)
         return best
 
     def take_due(self, conversation: Hashable, can_start: Callable[[HeldEntry], bool]):
         """Pop the queue head of ``conversation`` if it is due and ``can_start(head)`` agrees (no running turn, the
         runner's own view). Opens the turn record, marks the event released and does the accounting. Returns
-        ``(entry, reason, age_seconds)`` or None. ``reason`` is ``timer``, ``human``, ``disabled`` or ``retry``."""
+        ``(entry, reason, age_seconds)`` or None. ``reason`` is ``timer``, ``human``, ``disabled`` or ``retry``. While
+        the account gate holds ``conversation`` nothing is taken; once it clears the queue goes on in order."""
         settings = self._settings()
         now = self._clock()
         with self._lock:
@@ -605,6 +686,8 @@ class BotLoopGuard:
                                    else "its end was never reported")
             head = hold.queue[0]
             enabled = settings.enabled
+            if enabled and self._account_gate_seconds(conversation, now) is not None:
+                return None  # the account gate holds: nothing is handed over, person-released or not (owner decision)
             if not enabled:
                 hold.paused = False
             wait, at_cap = 0.0, False
@@ -849,10 +932,22 @@ class BotLoopGuard:
         if hold.level == 1 and not hold.inflight:
             hold.notice_hold = hold.notice_pause = hold.notice_over = False  # the episode is over
 
+    def _account_gate_seconds(self, conversation: Hashable, now: float) -> Optional[float]:
+        """How long the account gate still holds ``conversation``: None when it does not, ``math.inf`` until a person
+        or a succeeding turn ends it, else the seconds to the provider's reset."""
+        chain = self._chains.get(conversation)
+        if chain is None or not chain.account_held(now):
+            return None
+        return math.inf if chain.held_until is None else max(0.0, chain.held_until - now)
+
     def _chain_for_hold(self, conversation: Hashable, now: float, settings: BotLoopGuardSettings) -> _Chain:
         chain = self._chains.get(conversation)
+        if chain is not None and chain.held and not chain.account_held(now):
+            chain = None  # the account limit reset: this message starts a fresh chain (as ``chain_admit``)
         if chain is None or now - chain.updated > settings.cooldown_seconds:
             fresh = _Chain()
+            if chain is not None and chain.account_held(now):  # an idle chain's rebuild never ends the account gate
+                fresh.held, fresh.held_until = True, chain.held_until
             hold = self._holds.get(conversation)
             if hold is not None:  # a held message's ask is kept while it is held, not expired by cooldown_seconds
                 for entry in hold.queue:
@@ -931,19 +1026,27 @@ class BotLoopGuard:
             for key in [k for k, until in self._cooldown_until.items() if until <= now]:
                 del self._cooldown_until[key]
         # An idle chain (no message for cooldown_seconds) is forgotten, so ``tracking_chains`` does not stay true for an
-        # exchange that ended; a held message's ask outlives that: ``_chain_for_hold`` rebuilds it from the queue.
+        # exchange that ended; a held message's ask outlives that: ``_chain_for_hold`` rebuilds it from the queue. A
+        # chain under an unexpired (or indefinite) account gate is kept: dropping it would end the gate.
         if now - self._last_chain_sweep >= min(settings.window_seconds, settings.cooldown_seconds):
             self._last_chain_sweep = now
-            for key in [k for k, chain in self._chains.items() if now - chain.updated > settings.cooldown_seconds]:
+            for key in [k for k, chain in self._chains.items()
+                        if not chain.account_held(now) and now - chain.updated > settings.cooldown_seconds]:
                 del self._chains[key]
 
 
 class _Chain:
     """One bot-to-bot exchange since the last human message in a conversation."""
-    __slots__ = ("asks", "hops", "replied_to", "updated")
+    __slots__ = ("asks", "held", "held_until", "hops", "replied_to", "updated")
 
     def __init__(self) -> None:
+        self.held = False
+        self.held_until: float | None = None  # guard clock (counts suspend); None = until a human or a success
         self.hops = 0
         self.asks: dict[tuple[str, str], bool] = {}  # ask -> still held (insertion order = age)
         self.replied_to: str = ""
         self.updated = 0.0
+
+    def account_held(self, now: float) -> bool:
+        """Whether the account gate (``BotLoopGuard.hold``) still holds this conversation at guard time ``now``."""
+        return self.held and (self.held_until is None or now < self.held_until)

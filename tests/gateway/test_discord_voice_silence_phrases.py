@@ -37,7 +37,7 @@ def _stub_stt(monkeypatch, transcript: str) -> None:
             fh.write(b"RIFF")
 
     monkeypatch.setattr(adapter_mod.VoiceReceiver, "pcm_to_wav", pcm_to_wav)
-    monkeypatch.setattr("tools.transcription_tools.transcribe_audio",
+    monkeypatch.setattr("speech.transcription.transcriber.transcribe_audio",
                         lambda path: {"success": True, "transcript": transcript})
 
 
@@ -71,7 +71,7 @@ async def test_correct_is_kept(monkeypatch):
 
 def test_shared_set_is_unchanged():
     """The three phrases live on the Discord path only; the shared set keeps a CLI reader's shape."""
-    from tools.voice_mode_transcript import WHISPER_HALLUCINATIONS, is_whisper_hallucination
+    from speech.voice_mode_transcript import WHISPER_HALLUCINATIONS, is_whisper_hallucination
 
     assert WHISPER_HALLUCINATIONS == {
         "thank you", "thanks for watching", "subscribe to my channel", "like and subscribe",

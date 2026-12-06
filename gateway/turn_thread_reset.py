@@ -1,6 +1,6 @@
 """Make a reused turn-executor thread look like a new one to its next item.
 
-Turn code keys some state by the running thread instead of by turn: ``tools.interrupt`` bits and
+Turn code keys some state by the running thread instead of by turn: ``tools.context`` bits and
 reasons by thread id, per-turn callbacks in module ``threading.local`` objects, and the sudo
 password cache's thread scope (the fallback when a turn has no session key). A new thread starts
 with none of it; a parked executor worker (gateway/turn_executor.py) must drop all of it before it
@@ -18,7 +18,7 @@ import threading
 
 _PER_TURN_THREAD_LOCALS = (
     ("tools.terminal_tool", "_callback_tls"),
-    ("tools.environments.base", "_activity_callback_local"),
+    ("terminal_backends.environment", "_activity_callback_local"),
     ("agent.vault_backends.unlock", "_callback_tls"),
     ("agent.vault_backends.unlock", "_current_session_tls"),
     ("agent.auxiliary_client", "_aux_probe_state"),
@@ -40,10 +40,10 @@ def reset_reused_thread_state() -> None:
     # Every attribute is read with getattr: another thread's first import of a module puts it in
     # sys.modules before its body has run, and a half-built module holds no state for this thread
     # yet. A raise here would retire the worker for nothing.
-    set_interrupt = getattr(sys.modules.get("tools.interrupt"), "set_interrupt", None)
+    set_interrupt = getattr(sys.modules.get("tools.context"), "set_interrupt", None)
     if set_interrupt is not None:
         set_interrupt(False, tid)  # clears the bit, its reason and a pending yield
-    sudo = sys.modules.get("tools.terminal_tool_sudo")
+    sudo = sys.modules.get("terminal_backends.sudo")
     lock = getattr(sudo, "_sudo_password_cache_lock", None)
     cache = getattr(sudo, "_sudo_password_cache", None)
     if lock is not None and cache is not None:

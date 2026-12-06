@@ -18,7 +18,7 @@ RUN_PROMPT = "This run only reads and reports; it changes nothing."
 
 def _hand_off_through_fake_worker_spawn(scheduler, monkeypatch, tmp_path, job, extra_prompt):
     """Drive the real ``run_one_job`` down the managed-gateway path; return the spawned payload."""
-    from tools.process_registry import GatewayChildDispatch
+    from gateway.systemd_scope import GatewayChildDispatch
 
     class FakeProcess:
         returncode = None
@@ -55,7 +55,7 @@ def _hand_off_through_fake_worker_spawn(scheduler, monkeypatch, tmp_path, job, e
     monkeypatch.setattr(scheduler, "get_execution", lambda _execution_id: next(statuses))
     monkeypatch.setattr(scheduler.subprocess, "Popen", popen)
     monkeypatch.setattr(
-        "tools.process_registry.restart_safe_gateway_child_argv",
+        "gateway.systemd_scope.restart_safe_gateway_child_argv",
         lambda command, **_kwargs: GatewayChildDispatch("scoped", ["scope", "--", *command]))
     monkeypatch.setattr(
         "cron.scheduler_worker_failure.record_unknown_worker_outcome", lambda *_a, **_k: True)

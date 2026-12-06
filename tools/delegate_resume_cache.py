@@ -12,7 +12,7 @@ holds the last :class:`~agent.prompt_cache_clock.CacheEvent` its route wrote, re
 
 A child with no clock event — a route that reports no cache tokens, F4: nothing cached to lose — has no window and
 continues as an exempt outcome does. ``delegation.resume_window_seconds`` overrides the tier's window (and ``0`` is
-no window) through :func:`tools.delegate_tool_config._resume_window_seconds`.
+no window) through :func:`agent.subagents.config._resume_window_seconds`.
 
 The prices come from the fork's own table (``agent.usage_pricing.get_pricing_entry``): the child's model is the one
 the event was sent on, and a 1 h write is priced at the table's own 1 h rate or, as ``_cache_write_buckets`` does
@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Callable, Iterable, Optional
 
-logger = logging.getLogger("tools.delegate_tool")
+logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the delegation runtime
 
 #: The three states ``action='list'`` renders (``cache: warm`` / ``cache: cold (~$X to resume)`` / ``cache: none``).
 WARM, COLD, NONE = "warm", "cold", "none"
@@ -155,7 +155,7 @@ def assess(event: Any, *, profile: Optional[str] = None, now: float = 0.0,
     if idle is None and idle_fallback is not None:
         fallback = idle_fallback()
         idle = max(0, int(fallback)) if isinstance(fallback, (int, float)) and not isinstance(fallback, bool) else None
-    from tools.delegate_tool_config import _resume_window_seconds
+    from agent.subagents.config import _resume_window_seconds
     window = _resume_window_seconds(profile, tier=tier)
     if exempt:
         return CacheAssessment(WARM, idle, window, tier, tokens)
@@ -229,7 +229,7 @@ def saved_clocks(parent_agent: Any, session_ids: Iterable[str]) -> dict[str, Any
         return out
     try:
         from persistence_assembly import open_persistence
-        from tools.delegate_tool_resumable import store_scope_of
+        from agent.subagents.resumable import store_scope_of
         scope = store_scope_of(getattr(parent_agent, "_session_db", None))
         if scope is None:
             return out

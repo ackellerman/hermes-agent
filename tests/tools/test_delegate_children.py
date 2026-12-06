@@ -306,7 +306,7 @@ def test_keep_never_for_review_plugin_or_unknown_origins(db, origin):
 
 def test_keep_review_dispatch_carries_the_review_origin(monkeypatch):
     from agent import review_engine
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
     seen = {}
 
     def fake_delegate_task(**kwargs):
@@ -322,7 +322,7 @@ def test_keep_review_dispatch_carries_the_review_origin(monkeypatch):
 
 def _stub_delegate_task_build(monkeypatch, on_build):
     """``delegate_task`` up to ``_build_children``, which runs *on_build* and stops the call there."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     def fake_build_children(*_a, **_k):
         on_build()
@@ -332,7 +332,7 @@ def _stub_delegate_task_build(monkeypatch, on_build):
     monkeypatch.setattr(delegate_tool, "_build_children", fake_build_children)
     monkeypatch.setattr(delegate_tool, "_routes_for", lambda *a, **k: ([route], None))
     monkeypatch.setattr(delegate_tool, "create_live_transcripts", lambda *a, **k: (None, [], []), raising=False)
-    import tools.delegation_live_log as live
+    import agent.subagents.live_log as live
     monkeypatch.setattr(live, "create_live_transcripts", lambda *a, **k: (None, [], []))
 
 
@@ -340,7 +340,7 @@ def test_keep_delegate_task_builds_children_under_its_origin(monkeypatch):
     """Only the model's own call (``run_agent._dispatch_delegate_task``) builds under ``model``; a direct caller
     that names no origin builds under None (never kept); an internal caller's origin is used as given."""
     from run_agent import AIAgent
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
     seen = []
     _stub_delegate_task_build(monkeypatch, lambda: seen.append(dc.current_spawn_origin()))
     parent = SimpleNamespace(session_id="p", _delegate_depth=0, _session_db=None)
@@ -354,7 +354,7 @@ def test_keep_delegate_task_builds_children_under_its_origin(monkeypatch):
 def test_keep_registry_and_plugin_dispatch_of_delegate_task_write_no_row(db, monkeypatch, door):
     """The registry handler is reached only by non-model callers (the model goes through
     ``_dispatch_delegate_task``), chiefly a plugin's ``ctx.dispatch_tool("delegate_task", ...)``: never kept."""
-    from tools import delegate_tool  # registers delegate_task
+    from tools import delegate_task_tool  # noqa: F401  registers delegate_task
     from tools.registry import registry
     parent = _parent(db, source="desktop")
     outcome = {}
@@ -380,7 +380,7 @@ def test_keep_registry_and_plugin_dispatch_of_delegate_task_write_no_row(db, mon
 
 def test_keep_subagent_lifecycle_launch_writes_no_row(db, monkeypatch):
     from agent import subagent_lifecycle as sl
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
     parent = _parent(db, source="desktop")
     outcome = {}
 
@@ -394,7 +394,7 @@ def test_keep_subagent_lifecycle_launch_writes_no_row(db, monkeypatch):
         return child
 
     monkeypatch.setattr(delegate_tool, "_build_child_preserving_parent_tools", fake_build)
-    from tools import delegate_tool_routes
+    from agent.subagents import routes as delegate_tool_routes
     monkeypatch.setattr(delegate_tool_routes, "_resolve_delegation_credentials", lambda *a, **k: {
         "model": "m", "provider": None, "base_url": None, "api_key": None, "api_mode": None})
     monkeypatch.setattr(sl, "_EXECUTOR", SimpleNamespace(submit=lambda *a, **k: Future()))
@@ -426,7 +426,7 @@ def test_keep_via_real_build_child_agent(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     from hermes_state import SessionDB
     from run_agent import AIAgent
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
     handle = _open(tmp_path / "state.db")
     kw = dict(api_key="k", base_url="https://openrouter.ai/api/v1", provider="openrouter", api_mode="chat_completions",
               model="anthropic/claude-sonnet-4.6", quiet_mode=True, skip_context_files=True, skip_memory=True,
@@ -522,7 +522,7 @@ def test_fence_stale_verdict_keeps_a_live_worker_running_until_it_exits(db, monk
     """The parent's wait ends on the stale verdict while the worker is alive: the row keeps beating, stays
     ``running`` (``wait_abandoned_at``), a resume gets a steer receipt and a claim is refused; once the worker
     exits it is idle and resumable."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     class Wedged:
         def __init__(self):
@@ -557,7 +557,7 @@ def test_fence_stale_verdict_keeps_a_live_worker_running_until_it_exits(db, monk
         assert dc.note_spawn(parent, child, goal="g", context=None, toolsets=None, role="leaf", model=None)
     child._subagent_id = None  # keep the live registry out of this test
     monkeypatch.setattr(dc, "HEARTBEAT_INTERVAL_S", 0.02)
-    from tools import delegate_tool_child_run as child_run
+    from agent.subagents import child_run
     monkeypatch.setattr(child_run, "_HEARTBEAT_INTERVAL", 0.01)
     monkeypatch.setattr(child_run, "_HEARTBEAT_STALE_CYCLES_IDLE", 2)
     monkeypatch.setattr(child_run, "_STALE_RESULT_GRACE_SECONDS", 0.05)
@@ -775,7 +775,7 @@ def test_orphan_runner_without_start_ticks_uses_the_heartbeat_age(db):
 def test_orphan_replayed_unknown_completion_carries_the_kept_line(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     from hermes_state import SessionDB
-    from tools import async_delegation as ad
+    from agent.subagents import background as ad
     handle = _open(tmp_path / "state.db")
     try:
         parent = _parent(handle, source="cli")
@@ -1215,7 +1215,8 @@ def test_orphan_unreadable_runner_falls_to_the_heartbeat_age(db, monkeypatch):
 def test_orphan_async_units_stamp_the_ledger_unit_id_on_their_children(monkeypatch, independent):
     """Live-transcript creation failed (no live id): every unit still gets its own ledger id, and its children
     carry it."""
-    from tools import delegate_tool_config, delegate_tool_dispatch as dd
+    from agent.subagents import config as delegate_tool_config
+    from agent.subagents import batch as dd
     seen = []
 
     def dispatch(unit, unit_id, _slot_key, _routing):
@@ -1240,7 +1241,7 @@ def test_orphan_async_units_stamp_the_ledger_unit_id_on_their_children(monkeypat
 def test_orphan_replay_keyed_on_the_unit_id_without_a_live_delegation_id(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     from hermes_state import SessionDB
-    from tools import async_delegation as ad
+    from agent.subagents import background as ad
     handle = _open(tmp_path / "state.db")
     try:
         parent = _parent(handle, source="cli")
@@ -1463,7 +1464,7 @@ def test_prune_chain_keeps_the_parent_and_the_alias_still_resolves(db, monkeypat
 
     A prune whose age takes the parent spares the whole chain, so the ``subagent_id`` alias still resolves
     through ``stored_child_session``, ``latest_session_id`` is right and the resume precondition holds."""
-    from tools.delegate_tool_sessions import stored_child_session
+    from agent.subagents.sessions import stored_child_session
     monkeypatch.setattr(dc, "_delegation_cfg", dict)
     _ended(db, "parent")                                    # the holder's conversation, aged past the window
     _child_session(db, "kid-1", "parent", "sa-0-aaaa")       # the kept child's first segment
@@ -1490,7 +1491,7 @@ def test_prune_chain_keeps_the_parent_and_the_alias_still_resolves(db, monkeypat
 
 def test_prune_chain_spares_a_compression_ancestor_above_the_delegate_hop(db, monkeypatch):
     """The parent rotated before it delegated: its own compression ancestors are on the child's chain."""
-    from tools.delegate_tool_sessions import stored_child_session
+    from agent.subagents.sessions import stored_child_session
     monkeypatch.setattr(dc, "_delegation_cfg", dict)
     _ended(db, "conv-0", end="compression")                 # the conversation root (holder's lineage)
     _ended(db, "conv-1", parent="conv-0")                   # its rotation: where the child delegated from
@@ -1510,7 +1511,7 @@ def test_prune_chain_spares_two_compression_hops_above_the_delegate_hop(db, monk
     """Two compression hops above the delegate hop are spared, and the row above the conversation root —
     the pre-/reset session, which the walk stops below — is NOT (r3 finding 1: the parent-sparing step must
     not reach past the root, so the prune actually deletes it)."""
-    from tools.delegate_tool_sessions import stored_child_session
+    from agent.subagents.sessions import stored_child_session
     monkeypatch.setattr(dc, "_delegation_cfg", dict)
     _ended(db, "conv-prev", end="reset")          # above the conversation root: the walk stops below it
     _ended(db, "conv-0", parent="conv-prev", end="compression", model_config={"_reset_from": "conv-prev"})
@@ -1603,7 +1604,7 @@ def test_prune_parent_null_step_still_orphans_an_unprotected_child(db, monkeypat
 def test_prune_chain_of_a_grandchild_includes_its_parent_childs_rows(db, monkeypatch):
     """A nested child's walk crosses a delegate hop, the parent child's compression rotation, then another
     delegate hop: only the grandchild is retained, yet the child's own rows are on its chain."""
-    from tools.delegate_tool_sessions import stored_child_session
+    from agent.subagents.sessions import stored_child_session
     monkeypatch.setattr(dc, "_delegation_cfg", dict)
     _ended(db, "parent")
     _child_session(db, "kid-1", "parent", "sa-0-kid")   # the child itself is not kept
@@ -1741,7 +1742,7 @@ def test_prune_above_a_reset_root_does_not_spare_the_pre_reset_session(db, monke
     """r3 finding 1: a /reset root's ``parent_session_id`` names the previous conversation, which the walk
     deliberately stops below. The parent-sparing step must not be seeded with a conversation root, or it
     spares that row too and the prune skips a deletion it should make."""
-    from tools.delegate_tool_sessions import stored_child_session
+    from agent.subagents.sessions import stored_child_session
     monkeypatch.setattr(dc, "_delegation_cfg", dict)
     store = _reset_lineage(db)
 
@@ -1807,7 +1808,7 @@ def test_prune_never_retires_the_stored_parent_it_still_needs(db, monkeypatch):
 
 def _dispatch_batch(parent, children):
     """A background ``_Batch`` over *children* (``(task_index, task, child)``), as ``delegate_task`` builds it."""
-    from tools import delegate_tool_dispatch as dd
+    from agent.subagents import batch as dd
     tasks = [{"goal": f"goal-{i}"} for i, _, _ in children]
     return dd, dd._Batch(
         tasks, list(children), parent, {"model": "m"}, None, "leaf", len(children), None,
@@ -1817,7 +1818,7 @@ def _dispatch_batch(parent, children):
 
 def _stub_dispatch(monkeypatch, dd):
     """Keep the payload path in-process: admission accepts every unit, no worker runs."""
-    from tools import delegate_tool_config
+    from agent.subagents import config as delegate_tool_config
     monkeypatch.setattr(dd, "_dispatch_unit",
                         lambda unit, unit_id, _slot, _routing: {"status": "dispatched", "delegation_id": unit_id})
     monkeypatch.setattr(dd, "_resolve_async_wake_sid", lambda *a, **k: "wake")
@@ -1858,7 +1859,7 @@ def test_ids_dispatch_handle_carries_child_id_and_subagent_id_per_kept_child(db,
 def test_ids_completion_result_carries_child_id_and_the_resume_hint(db):
     """Every completion result of a kept child carries ``child_id`` and ``subagent_id`` and a one-line
     ``resume_hint``; the child's answer itself is left clean (the hint is parent-facing prose)."""
-    from tools.delegate_tool_results import _finalize_child_results
+    from agent.subagents.results import _finalize_child_results
     parent = _parent(db)
     kept, _, _, was_kept = _spawn(db, parent, start=False)
     assert was_kept
@@ -1882,8 +1883,8 @@ def test_ids_completion_result_carries_child_id_and_the_resume_hint(db):
 
 def test_ids_completion_text_ends_with_the_resume_hint(db):
     """The completion message the parent reads ends with the kept child's resume hint."""
-    from tools.delegate_tool_results import _finalize_child_results
-    from tools.process_registry_notifications import _format_batch_delegation
+    from agent.subagents.results import _finalize_child_results
+    from agent.completion_notices.rendering import _format_batch_delegation
     parent = _parent(db)
     kept, _, _, _ = _spawn(db, parent, start=False)
     task = {"goal": "g"}
@@ -1901,7 +1902,7 @@ def test_ids_completion_text_ends_with_the_resume_hint(db):
 
 def _live_child_record(subagent_id, parent, **extra):
     """Register a live child agent under *subagent_id*, owned by *parent*'s durable session."""
-    import tools.delegate_tool_registry as dtr
+    import agent.subagents.registry as dtr
 
     class _StubChild:
         def __init__(self):
@@ -1939,7 +1940,8 @@ def test_ids_steer_and_stop_accept_child_id_resolved_to_the_live_subagent_id(db,
 
 
 def test_ids_delegate_task_routes_child_id_to_the_control_plane(db, monkeypatch):
-    from tools.delegate_tool import DELEGATE_TASK_SCHEMA, delegate_task
+    from agent.subagents.spawn import delegate_task
+    from tools.delegate_task_tool import DELEGATE_TASK_SCHEMA
     assert "child_id" in DELEGATE_TASK_SCHEMA["parameters"]["properties"]
     parent = _parent(db)
     child, future, _, _ = _spawn(db, parent)
@@ -1955,13 +1957,13 @@ def test_ids_delegate_task_routes_child_id_to_the_control_plane(db, monkeypatch)
 
 
 def test_ids_unknown_child_id_is_a_clear_error(db):
-    import tools.delegate_tool_registry as dtr
+    import agent.subagents.registry as dtr
     out = dtr._handle_control_action("steer", None, "x", _parent(db), child_id="no-such-child")
     assert "No child with child_id 'no-such-child'" in out
 
 
 def test_ids_finished_child_id_is_refused_not_a_silent_no_op(db):
-    import tools.delegate_tool_registry as dtr
+    import agent.subagents.registry as dtr
     parent = _parent(db)
     _, future, _, _ = _spawn(db, parent)
     _finish(future)
@@ -1972,7 +1974,7 @@ def test_ids_finished_child_id_is_refused_not_a_silent_no_op(db):
 
 
 def test_ids_child_id_held_by_another_conversation_does_not_resolve(db):
-    import tools.delegate_tool_registry as dtr
+    import agent.subagents.registry as dtr
     other = _parent(db, session_id="other")
     _, future, _, _ = _spawn(db, other)
     try:
@@ -2021,7 +2023,7 @@ def _title(db, session_id, title):
 
 def test_list_returns_a_kept_child_after_it_finished(db):
     """e3 red test: ``action='list'`` still names a child that finished (on e2's tree the count is 0)."""
-    import tools.delegate_tool_registry as dtr
+    import agent.subagents.registry as dtr
     parent = _parent(db)
     _kept_idle(db, parent)
 
@@ -2061,7 +2063,7 @@ def test_list_counts_a_running_kept_child_once(db):
 
 def test_list_default_scope_is_this_sessions_children_only(db):
     """Two sessions of one profile: the plain list is the caller's own children."""
-    import tools.delegate_tool_registry as dtr
+    import agent.subagents.registry as dtr
     mine = _parent(db, session_id="parent")
     other = _parent(db, session_id="other")
     _kept_idle(db, mine, child_sid="kid-mine", subagent_id="sa-0-mine")
@@ -2076,7 +2078,7 @@ def test_list_default_scope_is_this_sessions_children_only(db):
 
 
 def test_list_profile_scope_adds_the_profiles_other_kept_children_with_their_holder(db):
-    import tools.delegate_tool_registry as dtr
+    import agent.subagents.registry as dtr
     mine = _parent(db, session_id="parent")
     other = _parent(db, session_id="other")
     _kept_idle(db, mine, child_sid="kid-mine", subagent_id="sa-0-mine", goal="mine")
@@ -2096,7 +2098,7 @@ def test_list_profile_scope_adds_the_profiles_other_kept_children_with_their_hol
 
 def test_list_query_filters_within_both_scopes(db):
     """``query`` is a case-insensitive substring over goal, child_id, subagent_id and title, in either scope."""
-    import tools.delegate_tool_registry as dtr
+    import agent.subagents.registry as dtr
     mine = _parent(db, session_id="parent")
     other = _parent(db, session_id="other")
     _kept_idle(db, mine, child_sid="kid-1", subagent_id="sa-0-aaaa", goal="Find the TOKEN")
@@ -2122,7 +2124,7 @@ def test_list_query_filters_within_both_scopes(db):
 def test_list_two_profiles_in_one_process_never_see_each_other(tmp_path):
     """Another profile's ``state.db`` is never opened: not in the default scope, not in ``scope='profile'``."""
     from hermes_state import SessionDB
-    import tools.delegate_tool_registry as dtr
+    import agent.subagents.registry as dtr
     alpha = _open(tmp_path / "profiles" / "alpha" / "state.db")
     beta = _open(tmp_path / "profiles" / "beta" / "state.db")
     db_a, db_b = alpha._db if hasattr(alpha, "_db") else alpha, beta._db if hasattr(beta, "_db") else beta
@@ -2147,7 +2149,7 @@ def test_list_two_profiles_in_one_process_never_see_each_other(tmp_path):
 def test_list_survives_a_restart(tmp_path):
     """A new process opens the same ``state.db``: the kept child is still listed, with no live registry at all."""
     from hermes_state import SessionDB
-    import tools.delegate_tool_registry as dtr
+    import agent.subagents.registry as dtr
     path = tmp_path / "state.db"
     first = _open(path)
     try:
@@ -2167,7 +2169,7 @@ def test_list_survives_a_restart(tmp_path):
 
 def test_list_profile_routes_child_is_read_only_to_the_session_that_spawned_it(db, tmp_path):
     """A child that ran as another profile (``profile_routes``) is listed, and read-only even for its spawner."""
-    import tools.delegate_tool_registry as dtr
+    import agent.subagents.registry as dtr
     parent = _parent(db)
     home = tmp_path / "profiles" / "researcher"
     home.mkdir(parents=True)
@@ -2191,7 +2193,7 @@ def test_list_profile_routes_child_is_read_only_to_the_session_that_spawned_it(d
 
 def test_list_keeps_the_newest_twenty_kept_children(db):
     """The plan's 20-child cap applies to kept rows; the newest by activity win and the note says so."""
-    import tools.delegate_tool_registry as dtr
+    import agent.subagents.registry as dtr
     parent = _parent(db)
     for i in range(22):
         _kept_idle(db, parent, child_sid=f"kid-{i:02d}", subagent_id=f"sa-{i:02d}", goal=f"task {i}")
@@ -2207,7 +2209,7 @@ def test_list_keeps_the_newest_twenty_kept_children(db):
 
 def test_list_does_not_wait_on_a_writer_lock(db):
     """The roster reads this every turn: a listing takes no write lock and never creates the table."""
-    import tools.delegate_tool_registry as dtr
+    import agent.subagents.registry as dtr
     parent = _parent(db)
     _kept_idle(db, parent)
     assert dtr._list_payload(parent)["count"] == 1
@@ -2226,7 +2228,7 @@ def test_list_does_not_wait_on_a_writer_lock(db):
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs /proc start ticks")
 def test_list_shows_a_dead_runners_child_as_idle_orphaned(db):
     """A row whose runner died (a restart's leftover) is listed by e1's rules: idle-orphaned and resumable."""
-    import tools.delegate_tool_registry as dtr
+    import agent.subagents.registry as dtr
     parent = _parent(db)
     child, _future, _, _ = _spawn(db, parent)
     dead = subprocess.Popen([sys.executable, "-c", "pass"])
@@ -2240,7 +2242,7 @@ def test_list_shows_a_dead_runners_child_as_idle_orphaned(db):
 
 
 def test_list_delegate_task_routes_scope_and_query(db):
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
     parent = _parent(db)
     _kept_idle(db, parent)
 
@@ -2260,8 +2262,8 @@ def test_ids_recovered_completion_of_a_finished_child_carries_its_ids(tmp_path, 
     and ``resume_hint`` the live completion would have carried (on e2's tree the durable copy is bare)."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     from hermes_state import SessionDB
-    from tools import async_delegation as ad
-    from tools import delegate_tool_dispatch as dd
+    from agent.subagents import background as ad
+    from agent.subagents import batch as dd
     handle = _open(tmp_path / "state.db")
     try:
         parent = _parent(handle, source="cli")
@@ -2305,7 +2307,7 @@ def test_ids_child_of_another_profile_never_resolves(tmp_path):
     """Carry-in 4: two profiles, two ``state.db`` files, one process — parent A can never address profile B's
     child by its ``child_id`` (a different mechanism from the other-conversation case)."""
     from hermes_state import SessionDB
-    import tools.delegate_tool_registry as dtr
+    import agent.subagents.registry as dtr
     alpha = _open(tmp_path / "profiles" / "alpha" / "state.db")
     beta = _open(tmp_path / "profiles" / "beta" / "state.db")
     db_a, db_b = alpha._db if hasattr(alpha, "_db") else alpha, beta._db if hasattr(beta, "_db") else beta

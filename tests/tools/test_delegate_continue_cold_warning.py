@@ -27,7 +27,7 @@ from tests.tools.test_delegate_continue_kept_children import (
 )
 from tests.waiting import wait_until
 from tools import delegate_children as dc
-from tools import delegate_tool_continue as dtc
+from agent.subagents import continuation as dtc
 
 FAR = 2_000_000_000.0  # 2033: far from every real timestamp these tests write
 
@@ -55,7 +55,7 @@ def _configure(delegation):
 
 def _db_path(parent):
     """The parent's ``state.db``: the scope the parent's store handle resolves to."""
-    from tools.delegate_tool_resumable import store_scope_of
+    from agent.subagents.resumable import store_scope_of
     return Path(store_scope_of(parent._session_db).hermes_home_key) / "state.db"
 
 
@@ -118,7 +118,7 @@ def _spawned(home, delegation=None):
 
 def _continue(parent, sid, message, cold_ok=None):
     """The model's own continue; ``cold_ok`` is sent only when a test sets it."""
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
     extra = {} if cold_ok is None else {"cold_ok": cold_ok}
     return json.loads(delegate_task(action="continue", subagent_id=sid, message=message, background=True,
                                     parent_agent=parent, origin="model", **extra))
@@ -140,10 +140,10 @@ def test_past_window_returns_cost_without_running(monkeypatch, tmp_path):
     assert "\n" not in error, cont  # exactly one line
     assert len(model.builds) == 1 and len(model.turns) == 1  # nothing rebuilt, nothing started
     assert _durable(parent, sid)["state"] == "completed"  # not left `claimed`
-    from tools.delegate_tool_registry import _recent_subagents
+    from agent.subagents.registry import _recent_subagents
     assert _recent_subagents[sid].get("resume")  # the in-process spec was handed back too
 
-    from tools import delegate_tool_resumable as resumable
+    from agent.subagents import resumable
     record, err = resumable.claim(parent, sid)
     assert err is None and record is not None and record["state"] == "completed", (record, err)
     resumable.release(parent, sid, record)  # leave the row as we found it
@@ -294,7 +294,7 @@ def test_config_window_overrides_tier(monkeypatch, tmp_path):
     The reader is monkeypatched with the RAW mapping: the real loader deep-merges its own ``default`` entry in
     before the guard sees it, so a value set through the loader could never reach the tier fallback.
     """
-    from tools import delegate_tool_config
+    from agent.subagents import config as delegate_tool_config
 
     clock = _Clock()
     _use_clock(monkeypatch, clock)
@@ -347,7 +347,7 @@ def test_list_shows_cache_state_and_cost(tmp_path):
     _set_clock(parent, sessions[1], _event(sent_at=now - 1000))
     # the third child's route reported no cache tokens: no event is saved for it
 
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
     listed = json.loads(delegate_task(action="list", parent_agent=parent))
     entries = {e["subagent_id"]: e for e in listed["children"]}
     assert set(entries) == set(ids), listed

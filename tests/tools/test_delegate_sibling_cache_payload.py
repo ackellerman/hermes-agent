@@ -76,7 +76,7 @@ def _sibling_first_requests(cache_ttl: str = "auto"):
     from run_agent import AIAgent
     from tests.e2e.core.history._helpers import NO_BACKGROUND_REVIEW, OFFLINE_CONFIG
     from tests.fakes.fake_llm_provider import FakeLLMServer, Text, write_hermes_home
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
 
     home = Path(os.environ["HERMES_HOME"])
     skill = home / "skills" / "probe" / SKILL_MARK

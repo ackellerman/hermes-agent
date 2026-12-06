@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from hermes_constants import get_hermes_home
-from tools.stt_lease import acquire_stt_lease, release_stt_lease
+from speech.transcription.lease import acquire_stt_lease, release_stt_lease
 
 logger = logging.getLogger(__name__)
 
@@ -116,7 +116,7 @@ def _cuda_extra_selected() -> bool:
     ``nvidia.cublas``), which is the same proof the preloader uses. Resolving it imports no wheel.
     """
     try:
-        from tools.transcription_local import cuda_library_dir
+        from speech.transcription.local import cuda_library_dir
 
         return cuda_library_dir() is not None
     except (ImportError, AttributeError):  # no local-STT module, or a tree without the resolver
@@ -292,7 +292,7 @@ class DiscordVoiceReadyMixin:
     def _voice_stt_requested_device() -> str:
         """``stt.local.device`` as configured (``auto`` when unset), the gate's point of comparison."""
         try:
-            from tools.transcription_tools import _load_stt_config
+            from speech.transcription.transcriber import _load_stt_config
 
             local = (_load_stt_config() or {}).get("local") or {}
             return str(local.get("device") or "auto").strip().lower()

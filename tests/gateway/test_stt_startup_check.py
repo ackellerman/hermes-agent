@@ -39,7 +39,8 @@ class _Runner(GatewayStartupMixin):
 @pytest.fixture
 def stt(monkeypatch):
     """A local provider whose faster-whisper import, preload and CUDA probe are all observable."""
-    from tools import stt_lease, transcription_tools
+    from speech.transcription import lease as stt_lease
+    from speech.transcription import transcriber as transcription_tools
 
     monkeypatch.setattr(transcription_tools, "_get_provider", lambda cfg: "local")
     monkeypatch.setattr(transcription_tools, "_load_stt_config", lambda: LOCAL_CFG)
@@ -61,7 +62,7 @@ def _warnings(caplog):
 
 
 def test_cloud_provider_is_skipped_without_a_word(stt, caplog, monkeypatch):
-    from tools import transcription_tools
+    from speech.transcription import transcriber as transcription_tools
 
     monkeypatch.setattr(transcription_tools, "_get_provider", lambda cfg: "openai")
 
@@ -140,7 +141,7 @@ def test_warns_once_when_device_cuda_with_no_visible_gpu(stt, caplog, monkeypatc
 
 
 def test_never_installs_when_faster_whisper_is_absent(stt, caplog, monkeypatch):
-    from tools import transcription_tools
+    from speech.transcription import transcriber as transcription_tools
 
     monkeypatch.setattr(stt_startup, "_faster_whisper_available", lambda: False)
 
@@ -422,6 +423,9 @@ class _BootRunner(GatewayStartupMixin):
     def __init__(self):
         self.config = types.SimpleNamespace(multiplex_profiles=False)
         self.sequence: list[str] = []
+
+    async def _note_boot_platform_signature(self):
+        pass  # upstream's boot-signature step (gateway/run_platform_reconcile.py) is not under test
 
     def _start_install_faulthandler(self):
         self.sequence.append("faulthandler")

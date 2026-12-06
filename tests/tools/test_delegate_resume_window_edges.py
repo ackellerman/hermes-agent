@@ -21,7 +21,7 @@ from tests.tools.test_delegate_resume_window import (
 )
 from tests.waiting import wait_until
 from tools import delegate_children as dc
-from tools import delegate_tool_resumable as resumable
+from agent.subagents import resumable
 
 
 def _wait_idle(parent, count):
@@ -60,7 +60,7 @@ def test_list_payload_uses_the_rows_own_window(tmp_path, monkeypatch):
 
     parent = _kept_parent(tmp_path / "parent-db")
     model = _KeptModel()
-    with patch("tools.delegate_tool_routes._active_provider", return_value=_Roles(("reviewer", "implementer"))), \
+    with patch("agent.subagents.routes._active_provider", return_value=_Roles(("reviewer", "implementer"))), \
             patch("run_agent.AIAgent", side_effect=model):
         review, _a = _spawn_kept(parent, "review the change", profile="reviewer")
         impl, _b = _spawn_kept(parent, "build it", profile="implementer")
@@ -70,7 +70,7 @@ def test_list_payload_uses_the_rows_own_window(tmp_path, monkeypatch):
     _set_record(parent, review_sid, stopped_at=aged)
     _set_record(parent, impl_sid, stopped_at=aged)
 
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
     listed = json.loads(delegate_task(action="list", parent_agent=parent))
     entries = {e["subagent_id"]: e for e in listed["children"]}
     assert set(entries) == {review_sid, impl_sid}, listed
@@ -103,7 +103,7 @@ def test_list_payload_reads_records_only_for_idle_rows(tmp_path, monkeypatch):
         return real(parent_agent, ids)
 
     monkeypatch.setattr(resumable, "read_records", spy)
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
     listed = json.loads(delegate_task(action="list", parent_agent=parent))
     assert {e["subagent_id"] for e in listed["children"]} == {idle_sid, running_sid}, listed
     assert calls == [[idle_sid]], calls  # one read, for the idle child only

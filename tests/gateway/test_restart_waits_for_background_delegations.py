@@ -8,7 +8,7 @@ amputated the child. The same blind spot kept them out of the stop() drain, of
 ``gateway_state.json``'s ``active_agents``, of the draining status report and of the ``active-work``
 verb.
 
-Each test drives the real ``tools.async_delegation`` registry: a real unit whose child blocks on a
+Each test drives the real ``agent.subagents.background`` registry: a real unit whose child blocks on a
 ``threading.Event``, so every count asserted here is a live unit and not a stub.
 """
 
@@ -23,7 +23,7 @@ import pytest
 from gateway.run_active_work_verb import active_work_verb
 from tests.gateway.restart_test_helpers import make_restart_runner
 from tests.waiting import async_wait_until, wait_until
-from tools import async_delegation as delegation
+from agent.subagents import background as delegation
 
 SESSION_KEY = "agent:main:discord:thread:1"
 
@@ -70,7 +70,7 @@ async def _acknowledge_completed_notices(runner) -> None:
     route that call marks it ``_no_transport`` -- durable, replayed after the restart, and exactly the
     thing a restart wait must not hold for. This runner has no adapters, so the same call settles it.
     """
-    from tools.process_registry import process_registry as _pr
+    from terminal_backends.process_registry import process_registry as _pr
     await async_wait_until(lambda: delegation.active_count() == 0, timeout=5.0,
                            what="the delegation to finish")
     for _ in range(200):

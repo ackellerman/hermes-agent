@@ -964,6 +964,9 @@ _WECOM_GROUP_CONFIG = (
 )
 
 
+@pytest.mark.skip(reason="WeCom left core upstream (1cf261a8cd; catalog plugin): without the plugin, Platform('wecom') "
+                         "does not exist, so the offline replica reports authorizes_now=None and --effective "
+                         "refuses (exit 3). Re-enable with a registered WeCom platform fixture.")
 def test_wecom_per_group_sender_list_is_reported_and_removable(home, capsys):
     """F1 (round 3): ``extra.groups.<chat>.allow_from`` names the user — report it, remove it.
 

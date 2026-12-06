@@ -22,7 +22,7 @@ from persistence.conversation.sessions import NewSession
 
 def _built(inline: bool, monkeypatch, *, oneshot: bool = False):
     from agent.agent_init import _load_tools
-    from tools.delegate_tool_config import gateway_delegation_inline_scope
+    from agent.subagents.config import gateway_delegation_inline_scope
 
     if oneshot:
         monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
@@ -39,7 +39,7 @@ def _delegate(agent) -> dict:
 
 
 def test_a_joined_gateway_session_is_offered_continue_and_nothing_that_needs_a_running_child(monkeypatch):
-    from tools.delegate_tool import session_joins_delegation
+    from tools.delegate_task_tool import session_joins_delegation
 
     agent = _built(True, monkeypatch)
     function = _delegate(agent)
@@ -60,8 +60,8 @@ def test_a_one_shot_session_is_still_offered_no_action(monkeypatch):
 
 
 def test_the_joined_schema_survives_a_pin_restore_and_a_tools_refresh(monkeypatch):
-    from tools.delegate_tool import session_joins_delegation
-    from tools.mcp_tool_agent import refresh_agent_mcp_tools, restore_agent_tool_prefix, tool_pin_version
+    from tools.delegate_task_tool import session_joins_delegation
+    from agent.tool_snapshot import refresh_agent_mcp_tools, restore_agent_tool_prefix, tool_pin_version
 
     first = _built(True, monkeypatch)
     fresh = _built(False, monkeypatch)
@@ -98,7 +98,7 @@ class _ScriptedModel:
 
 def test_a_call_built_from_the_joined_schema_continues_the_child_inside_the_call(monkeypatch):
     """The model's view end to end: every argument it sends is one the joined schema offers."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     tools = _built(True, monkeypatch).tools
     offered = set(_delegate(SimpleNamespace(tools=tools))["parameters"]["properties"])
@@ -132,7 +132,7 @@ def test_a_call_built_from_the_joined_schema_continues_the_child_inside_the_call
 
 @pytest.mark.parametrize("action", ["list", "stop"])
 def test_unadvertised_live_control_still_answers_plainly(action, monkeypatch):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     parent = MagicMock(_delegate_depth=0, session_id="sess", _oneshot_session=False, _active_children=[],
                        _active_children_lock=None, tools=_built(True, monkeypatch).tools)

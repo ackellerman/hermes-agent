@@ -116,7 +116,7 @@ async def _join(adapter, cid=fx.VOICE_A):
 
 
 async def _speak(adapter, user=SPEAKER, text="refined the consulting pricing idea"):
-    with patch("tools.transcription_tools.transcribe_audio", return_value={"success": True, "transcript": text}):
+    with patch("speech.transcription.transcriber.transcribe_audio", return_value={"success": True, "transcript": text}):
         await adapter._process_voice_input(fx.GUILD, user, b"\x00" * 9600, adapter._voice_text_channels.get(fx.GUILD))
 
 
@@ -679,7 +679,7 @@ async def test_t6_a_session_opened_by_the_final_utterance_gets_its_id_and_the_fo
     await _join(adapter)
     fx.FakeReceiver.instances[-1].pending = [(SPEAKER, b"\x00" * 9600)]
 
-    with patch("tools.transcription_tools.transcribe_audio",
+    with patch("speech.transcription.transcriber.transcribe_audio",
                return_value={"success": True, "transcript": "one open question"}):
         await adapter.leave_voice_channel(fx.GUILD, reason="auto_leave", trigger="no_authorized_users")
     if turn == "slow":

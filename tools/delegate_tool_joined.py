@@ -7,7 +7,7 @@ gateway session lives on: a child that finished inside one call can be given its
 call, and the joined result already carries the ``subagent_id`` to name it. Only the controls that need a
 RUNNING child (list/steer/stop) have nothing to reach, so they stay unadvertised (the handler still answers
 them). The description keeps the one-shot delivery sentence: dispatch recognises the joined variant by it
-(``tools.delegate_tool.session_joins_delegation``).
+(``tools.delegate_task_tool.session_joins_delegation``).
 """
 from __future__ import annotations
 
@@ -15,9 +15,9 @@ from typing import Any
 
 _JOINED_CONTROL = {
     "action": {
-        "type": "string", "enum": ["spawn", "continue"],
+        "type": "string", "enum": ["spawn", "continue"], "default": "spawn",
         "description": (
-            "Default 'spawn'. 'continue' = give a FINISHED child of this conversation a follow-up (subagent_id + "
+            "'continue' = give a FINISHED child of this conversation a follow-up (subagent_id + "
             "message): it resumes its own conversation with its history, and its result returns in this tool call "
             "like a spawn. goal/tasks are ignored unless spawning."),
     },
@@ -31,7 +31,7 @@ _JOINED_CONTROL = {
 
 def joined_delegate_function(function: dict) -> dict:
     """A built ``delegate_task`` definition for a session that joins its children and outlives the call."""
-    from tools.delegate_tool import oneshot_delegate_function
+    from tools.delegate_task_tool import oneshot_delegate_function
     joined = oneshot_delegate_function(function)
     params = joined["parameters"]
     return {**joined, "parameters": {**params, "properties": {**params["properties"], **_JOINED_CONTROL}}}

@@ -31,7 +31,7 @@ def test_cron_job_agent_is_marked_never_keep(monkeypatch, tmp_path, cron_owner):
     monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider", lambda **_k: {
         "api_key": "test-key", "base_url": None, "provider": "test-provider", "api_mode": None, "command": None,
         "args": None})
-    monkeypatch.setattr("tools.mcp_tool_discovery.discover_mcp_tools", list)
+    monkeypatch.setattr("tools.mcp.manager.discover_mcp_tools", list)
     monkeypatch.setattr(cron_scheduler, "_get_hermes_home", lambda: tmp_path)
     monkeypatch.setattr(cron_scheduler, "get_fallback_chain", lambda _cfg: [])
     monkeypatch.setattr(cron_scheduler, "_guard_job_credential_exfil", lambda _job: None)

@@ -168,7 +168,7 @@ def _failed(name, full):
 
 
 def _spilled(name, full):
-    from tools.tool_result_storage import _build_persisted_message
+    from tools.results import _build_persisted_message
     return _build_persisted_message(full[:200], True, len(full), "/tmp/spill/skill_view.txt")
 
 
