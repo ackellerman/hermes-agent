@@ -22,6 +22,7 @@ import copy
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, Iterable
 
@@ -330,6 +331,21 @@ class CtxpkgCompactionMixin:
                 register_cache_anchor(text)
         except Exception:  # an anchor miss costs one cache write, never the session
             logger.debug("ctxpkg anchor re-registration failed", exc_info=True)
+        self._sweep_store()
+
+    # The sweep's clock; a test replaces it on the instance.
+    store_clock = staticmethod(time.time)
+
+    def _sweep_store(self, store: EpisodeStore | None = None) -> None:
+        """Run the store's sweep (``sweep.py``: at most once in 24 hours per seat); never raises."""
+        try:
+            from . import sweep as _sweep
+
+            store = store or self.store
+            _sweep.sweep(store.root.parent, now=self.store_clock(), session_id=self._session_id,
+                         keep_lineage=store.root.name)
+        except Exception:  # a sweep must never cost a session start or a compaction
+            logger.debug("ctxpkg sweep failed", exc_info=True)
 
     def compress(
         self, messages: list[dict[str, Any]], current_tokens: int | None = None,
@@ -435,9 +451,11 @@ class CtxpkgCompactionMixin:
         compressed.extend(tail)
 
         self._register_block(store, new_block)
-        return self._finalize_compressed(
+        result = self._finalize_compressed(
             compressed, canonical_messages, n_messages, spare_pending_images, pruned_count,
         )
+        self._sweep_store(store)
+        return result
 
     # ── protection between compactions ──────────────────────────────────────
 

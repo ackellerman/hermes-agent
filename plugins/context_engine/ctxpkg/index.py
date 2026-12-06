@@ -9,7 +9,7 @@ Several processes of one seat (gateway, CLI, cron) may open the file, and SQLite
 coordination between them: every call here opens its own connection and closes it.
 
 The life of an entry (expiry, recall extension, flag, permanent, degrade) is ``life.py``; reads here filter
-on the expiry.
+on the expiry. ``sweep.py`` removes what has expired, and is the only code that deletes a store file.
 
 Every write is fail-open. ``add_entry`` logs an index error at DEBUG and returns ``None``; it never raises,
 so a compaction, a prune or a turn never fails on the index. Stdlib only: this module imports nothing from

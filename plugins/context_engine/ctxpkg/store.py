@@ -165,13 +165,17 @@ class EpisodeStore:
             return f"ep-{self._next_number_locked():04d}"
 
     def _next_number_locked(self) -> int:
-        """One above both the highest stored episode and the highest ref this process has reserved.
+        """One above the highest stored episode, the highest indexed one and the highest ref reserved here.
 
         Caller holds ``_WARM_LOCK``: reading the directory and the reservation table must be one step, or
         two writers can each see the same highest number.
         """
         highest = _REF_RESERVATIONS.get(str(self.root), 0)
-        for ref in self.refs():
+        # ``index.jsonl`` too: the sweep removes an expired episode's file and leaves its row here, and a
+        # number that a reference block in some prompt still names must never be handed out again.
+        indexed = [row.get("ref") for row in self.index()]
+        for ref in [*self.refs(), *(ref for ref in indexed if isinstance(ref, str)
+                                    and RECALL_REF_RE.fullmatch(ref))]:
             with suppress(ValueError):
                 highest = max(highest, int(ref.rsplit("-", 1)[1]))
         return highest + 1
