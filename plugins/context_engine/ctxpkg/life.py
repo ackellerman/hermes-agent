@@ -148,8 +148,11 @@ def recall(base: Path | str, lineage: str, ref: str, *, now: float | None = None
                     new = max(old, moment + span)
                 connection.execute("UPDATE entries SET expires_at=?, recalls=?, last_recall_at=? WHERE id=?",
                                    (new, recalls, moment, row["id"]))
-                _event(connection, at=moment, entry_id=row["id"], session_id=session_id, action="recall",
-                       reason=None, detail={"old_expires_at": old, "new_expires_at": new, "recalls": recalls})
+                try:  # the event counts the recall; a failing write of it does not undo the extension
+                    _event(connection, at=moment, entry_id=row["id"], session_id=session_id, action="recall",
+                           reason=None, detail={"old_expires_at": old, "new_expires_at": new, "recalls": recalls})
+                except sqlite3.Error:
+                    logger.debug("ctxpkg recall event not written for entry %s", row["id"], exc_info=True)
                 connection.execute("COMMIT")
             except BaseException:
                 with suppress(sqlite3.Error):

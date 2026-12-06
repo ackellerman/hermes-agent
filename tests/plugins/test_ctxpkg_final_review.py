@@ -615,7 +615,7 @@ def test_a_valid_or_absent_expire_days_is_taken_without_a_warning(home, caplog):
         assert compaction_module.load_settings().expire_days == 30
         home.config["ctxpkg"] = {"expire_days": 7}
         assert compaction_module.load_settings().expire_days == 7
-        assert index_module.expire_days_value(None) == 30.0 and index_module.expire_days_value(0.5) == 0.5
+        assert index_module.expire_days_value(None) == 30.0 and index_module.expire_days_value(1.5) == 1.5
     assert not [record for record in caplog.records if "expire_days" in record.getMessage()]
 
 

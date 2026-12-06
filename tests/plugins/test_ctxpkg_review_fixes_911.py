@@ -419,7 +419,8 @@ def _events(tmp_path):
 def test_the_warm_figure_follows_a_host_trigger_under_200000(llm, tmp_path, monkeypatch):
     engine = _engine(host=150_000)
     builtin = _spy_builtin(monkeypatch)
-    short = _transcript(2)                                    # nothing to cut: a structural no-op
+    short = [_msg("system", "You are a test driver."), _msg("user", "hello, are you there?"),
+             _msg("assistant", "yes: tell me the first step")]    # nothing to cut: a structural no-op
     assert engine._warm_threshold() == 150_000
 
     engine.compress(list(short), current_tokens=149_999)
@@ -434,7 +435,9 @@ def test_a_no_op_does_not_send_the_next_good_compaction_to_the_net(llm, tmp_path
     engine = _engine()
     builtin = _spy_builtin(monkeypatch)
 
-    engine.compress(_transcript(2), current_tokens=150_000)   # a no-op under the warm figure: it stands
+    engine.compress([_msg("system", "You are a test driver."), _msg("user", "hello, are you there?"),
+                     _msg("assistant", "yes: tell me the first step")],
+                    current_tokens=150_000)                  # a no-op under the warm figure: it stands
     assert builtin == [] and engine._episode_no_op
     long = _transcript(14)
     result = engine.compress(list(long), current_tokens=250_000, force=True)

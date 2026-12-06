@@ -115,12 +115,15 @@ def sweep(base: Path | str, *, now: float | None = None, session_id: str | None 
                         continue
                     connection.execute("DELETE FROM entries_fts WHERE rowid=?", (entry_id,))
                     connection.execute("DELETE FROM entries WHERE id=?", (entry_id,))
-                    connection.execute(
-                        "INSERT INTO events (at, entry_id, session_id, action, reason, detail)"
-                        " VALUES (?,?,?,'expire',NULL,?)",
-                        (moment, entry_id, session_id, json.dumps(
-                            {"lineage": lineage, "ref": ref, "kind": kind, "created_at": created_at,
-                             "expires_at": expires_at, "file": file_state}, sort_keys=True)))
+                    try:  # the event is a record of the removal: a failing write of it does not undo one
+                        connection.execute(
+                            "INSERT INTO events (at, entry_id, session_id, action, reason, detail)"
+                            " VALUES (?,?,?,'expire',NULL,?)",
+                            (moment, entry_id, session_id, json.dumps(
+                                {"lineage": lineage, "ref": ref, "kind": kind, "created_at": created_at,
+                                 "expires_at": expires_at, "file": file_state}, sort_keys=True)))
+                    except sqlite3.Error:
+                        logger.debug("ctxpkg expire event not written for %s/%s", lineage, ref, exc_info=True)
                     removed += 1
                 connection.execute("COMMIT")
             except BaseException:

@@ -38,20 +38,36 @@ KINDS = ("turn", "tool")
 # An episode-named file larger than this is never read into memory by the reindex or the embedding pass.
 MAX_EPISODE_BYTES = 20 * 1024 * 1024
 DAY_SECONDS = 86_400.0
-# ``ctxpkg.expire_days``: how long an entry lives from its creation when nothing extends it.
+# ``ctxpkg.expire_days``: how long an entry lives from its creation when nothing extends it. A setting
+# outside ``EXPIRE_DAYS_MIN``..``EXPIRE_DAYS_MAX`` is not clamped: it is replaced by the default.
 EXPIRE_DAYS = 30
+EXPIRE_DAYS_MIN = 1
+EXPIRE_DAYS_MAX = 3650
 
 
 def expire_days_value(value: Any) -> float:
     """*value* as a number of days, or ``EXPIRE_DAYS`` (30): None is the default, and anything that is not a
-    positive finite number (0, a negative number, NaN, an infinity, a bool, text) falls back to it with a
-    WARNING. An entry is never created already expired, and never by accident without an end."""
+    number from 1 to 3650 (0, 0.5, a negative number, 3651, 1e308, a 400-digit integer, NaN, an infinity,
+    a bool, text) falls back to it with a WARNING. An entry is never created already expired, never with
+    an expiry no date can show, and never by accident without an end."""
     if value is None:
         return float(EXPIRE_DAYS)
-    if not isinstance(value, bool) and isinstance(value, (int, float)) and 0 < value < float("inf"):
+    # NaN fails both comparisons; an integer too large for a float is compared as an integer.
+    if (not isinstance(value, bool) and isinstance(value, (int, float))
+            and EXPIRE_DAYS_MIN <= value <= EXPIRE_DAYS_MAX):
         return float(value)
-    logger.warning("ctxpkg.expire_days must be a positive number of days, got %r; using %d", value, EXPIRE_DAYS)
+    logger.warning("ctxpkg.expire_days must be a number of days from %d to %d, got %s; using %d",
+                   EXPIRE_DAYS_MIN, EXPIRE_DAYS_MAX, _shown(value), EXPIRE_DAYS)
     return float(EXPIRE_DAYS)
+
+
+def _shown(value: Any) -> str:
+    """*value* as a log line may echo it: its type for a number too long to print, else 80 chars of repr."""
+    try:
+        text = repr(value)
+    except Exception:
+        return f"<{type(value).__name__}>"
+    return text if len(text) <= 80 else f"{text[:77]}..."
 _OPEN_RETRY_SECONDS = 0.02
 
 SCHEMA = (
@@ -205,10 +221,12 @@ def add_entry(base: Path | str, *, lineage: str, ref: str, text: str, kind: str 
     (``EXPIRE_DAYS`` when None). Only ``life.mark(level="permanent")`` removes an expiry. Its id is above
     every id an event names, so the events of a swept entry never come to point at a new one.
 
-    With *offload_event* a NEW entry also gets one ``offload`` event in the same transaction: the entry's
-    id, *session_id* (the session whose compaction or cold prune stored it), its creation time, and a
-    detail of ``kind``, ``lineage``, ``ref`` and ``chars`` (no entry text). A row that already exists gets
-    none, and neither does a reindex, which stores nothing new.
+    With *offload_event* a NEW entry also gets one ``offload`` event: the entry's id, *session_id* (the
+    session whose compaction or cold prune stored it), its creation time, and a detail of ``kind``,
+    ``lineage``, ``ref`` and ``chars`` (no entry text). A row that already exists gets none, and neither
+    does a reindex, which stores nothing new. The event is a measurement and is written best effort,
+    after the entry's two rows are committed: a failing event write is logged at DEBUG and costs the
+    entry nothing (it is still found by a search and still swept).
     """
     try:
         if kind not in KINDS:
@@ -221,6 +239,7 @@ def add_entry(base: Path | str, *, lineage: str, ref: str, text: str, kind: str 
         summary = summary if isinstance(summary, str) else ""
         with closing(connect(base)) as connection:
             connection.execute("BEGIN IMMEDIATE")
+            event: tuple[Any, ...] | None = None
             try:
                 ids_json = json.dumps(id_list, ensure_ascii=False)
                 known = connection.execute("SELECT id FROM entries WHERE lineage=? AND ref=?",
@@ -243,12 +262,8 @@ def add_entry(base: Path | str, *, lineage: str, ref: str, text: str, kind: str 
                         (entry_id, lineage, ref, kind, created_at, float(expires_at), len(text), summary,
                          ids_json, tool, archive))
                     if offload_event:
-                        connection.execute(
-                            "INSERT INTO events (at, entry_id, session_id, action, reason, detail)"
-                            " VALUES (?,?,?,?,?,?)",
-                            (created_at, entry_id, session_id or None, "offload", None, json.dumps(
-                                {"kind": kind, "lineage": lineage, "ref": ref, "chars": len(text)},
-                                sort_keys=True)))
+                        event = (created_at, entry_id, session_id or None, "offload", None, json.dumps(
+                            {"kind": kind, "lineage": lineage, "ref": ref, "chars": len(text)}, sort_keys=True))
                 connection.execute("INSERT INTO entries_fts (rowid, summary, ids, body) VALUES (?,?,?,?)",
                                    (entry_id, summary, " ".join(id_list), text))
                 connection.execute("COMMIT")
@@ -256,6 +271,13 @@ def add_entry(base: Path | str, *, lineage: str, ref: str, text: str, kind: str 
                 with suppress(sqlite3.Error):
                     connection.execute("ROLLBACK")
                 raise
+            if event is not None:
+                try:  # its own statement, after the entry is safe: the event never costs the entry its rows
+                    connection.execute(
+                        "INSERT INTO events (at, entry_id, session_id, action, reason, detail)"
+                        " VALUES (?,?,?,?,?,?)", event)
+                except Exception:
+                    logger.debug("ctxpkg offload event not written for %s/%s", lineage, ref, exc_info=True)
         if outcome is not None:
             outcome["status"] = "ok"
         return entry_id

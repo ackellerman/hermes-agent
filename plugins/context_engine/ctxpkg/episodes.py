@@ -56,6 +56,8 @@ class Episode:
     messages: list[dict[str, Any]] = field(default_factory=list)
     turn_first: int = 1
     turn_last: int = 1
+    #: The rest of a turn whose opening is not in the window (``leading_episodes``): it has no user row.
+    leading: bool = False
 
 
 def message_text(message: Any) -> str:
@@ -232,7 +234,8 @@ def leading_episodes(messages: Iterable[dict[str, Any]], max_chars: int = DEFAUL
     prepared = _prepare(messages)
     if not prepared:
         return []
-    return [Episode(messages=part, turn_first=turn, turn_last=turn) for part in _split_turn(prepared, max_chars)]
+    return [Episode(messages=part, turn_first=turn, turn_last=turn, leading=True)
+            for part in _split_turn(prepared, max_chars)]
 
 
 def extract_ids(text: str) -> list[str]:

@@ -208,10 +208,16 @@ def test_a_fallback_whose_event_cannot_be_written_still_compacts(llm, tmp_path, 
 
 # ── a no-op ──────────────────────────────────────────────────────────────────
 
+def _no_window():
+    """Three rows the head and the tail hold between them: nothing to cut, a structural no-op."""
+    return [_msg("system", "You are a test driver."), _msg("user", "hello, are you there?"),
+            _msg("assistant", "yes: tell me the first step")]
+
+
 def test_a_no_op_at_60000_tokens_returns_the_input_calls_no_summary_and_writes_no_event(llm, tmp_path, monkeypatch):
     engine = _engine()
     builtin = _spy_builtin(monkeypatch)
-    transcript = _transcript(2)
+    transcript = _no_window()
 
     result = engine.compress(list(transcript), current_tokens=60_000)
 
@@ -226,7 +232,7 @@ def test_a_no_op_at_60000_tokens_returns_the_input_calls_no_summary_and_writes_n
 def test_a_no_op_at_the_warm_cap_goes_to_the_built_in_and_writes_one_event(llm, tmp_path, monkeypatch):
     engine = _engine()
     builtin = _spy_builtin(monkeypatch)
-    transcript = _transcript(2)
+    transcript = _no_window()
 
     result = engine.compress(list(transcript), current_tokens=200_000)
 

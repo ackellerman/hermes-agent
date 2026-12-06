@@ -195,9 +195,11 @@ def test_split_turn_makes_several_episodes_with_one_turn_number(tmp_path, monkey
 
 
 def test_short_transcript_is_a_structural_no_op(tmp_path, monkeypatch):
-    """Too few messages to compress: the transcript comes back untouched and nothing is written."""
+    """Too few messages to compress (head and tail hold them all): the transcript comes back untouched
+    and nothing is written."""
     engine = _engine(tmp_path, monkeypatch)
-    messages = _transcript(1)
+    messages = [_msg("system", "You are a test driver."), _msg("user", "hello, are you there?"),
+                _msg("assistant", "yes: tell me the first step")]
     out = _compress(engine, messages, monkeypatch)
     assert out == messages
     assert engine.store.index() == [] and engine.compression_count == 0

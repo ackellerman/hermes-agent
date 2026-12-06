@@ -163,11 +163,12 @@ def test_a_50000_character_terminal_result_is_in_the_episode_file_byte_for_byte(
                                for number in range(2, first["parts"] + 1)]
     assert first["parts"] == 3 and "".join(parts) == stored
 
-    # the block line's chars and ids come from the stored text
+    # the block line's chars are the stored text's; its ids come from the rows as the prune left them, so a
+    # line does not grow with a tool result (gate review I-3)
     rows = {row["ref"]: row for row in engine.store.index()}
     row = rows[holding[0]]
     assert row["chars"] == len(stored) > BIG
-    assert row["ids"] == extract_ids(stored) and row["ids"], "the ids are not the stored text's"
+    assert len(extract_ids(stored)) == 24 and len(row["ids"]) < 24, "the ids were taken from the whole tool result"
     assert all(value in stored for value in row["ids"])
     line = block_line(holding[0], row["turn_first"], row["turn_last"], len(stored), row["summary"], row["ids"])
     block = next(message["content"] for message in result
