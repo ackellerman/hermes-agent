@@ -25,6 +25,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
+from agent.redact import redact_derived_text
 from agent.context_compressor import (
     _COMPACTION_TAIL_MARKER,
     _PRUNE_MIN_CHARS,
@@ -41,6 +42,7 @@ from .episodes import (
     message_text,
     recall_ref,
     render,
+    render_messages,
     segment,
 )
 from .embed import EmbedSettings
@@ -431,7 +433,10 @@ class CtxpkgCompactionMixin:
         span = messages[compress_start:compress_end]
         turn = store.current_turn()
         warm_pairs = self._warm_recall_pairs(span, store, turn, settings.warm_turns)
-        episodes = self._episodes_for_span(span, settings, store)
+        # Episodes are cut ONCE, from the un-pruned rows of the span, so a file holds each tool result
+        # whole. Head, tail and every token boundary above stay on the pruned list.
+        whole_span = self._whole_span(canonical_messages, messages, compress_start, compress_end)
+        episodes = self._episodes_for_span(whole_span, settings, store)
         if not episodes:
             # The window holds only the leftover rows of a turn whose head is protected: nothing to cut
             # into episodes, and writing a block with no lines would spend a compaction for no reclaim.
@@ -445,8 +450,14 @@ class CtxpkgCompactionMixin:
             )
             self._episode_no_op = "no_episode_in_span"
             return canonical_messages
-        rendered = [render(episode) for episode in episodes]
-        ids = [extract_ids(text) for text in rendered]
+        # Each episode is rendered twice from the same messages. ``stored`` is the file: the rows whole, through
+        # the host's strict redaction for text that outlives a compaction. ``rendered`` is the summariser's
+        # input: the same rows as the prune left them, so the flash prompt does not grow.
+        pruned_row = {id(whole): pruned for whole, pruned in zip(whole_span, span)}
+        stored = [redact_derived_text(render(episode)) for episode in episodes]
+        rendered = [render_messages(pruned_row.get(id(message), message) for message in episode.messages)
+                    for episode in episodes]
+        ids = [extract_ids(text) for text in stored]
         # Refs are named in the summariser's prompt, so they are reserved before the call and handed to
         # write_episode, which refuses a ref that already names a file.
         refs = store.take_refs(len(episodes))
@@ -454,14 +465,14 @@ class CtxpkgCompactionMixin:
         first_ref, last_ref = refs[0], refs[-1]
         lines = [
             block_line(ref, episode.turn_first, episode.turn_last, len(text), summary, episode_ids)
-            for ref, episode, text, summary, episode_ids in zip(refs, episodes, rendered, summaries, ids)
+            for ref, episode, text, summary, episode_ids in zip(refs, episodes, stored, summaries, ids)
         ]
         # The state note is the second flash call, and it is taken here, before the first write: a
         # compaction the host abandoned while that call was in flight writes neither the episodes nor
         # the block (``_fail_if_abandoned`` below).
         note = self._state_letter(messages, lines, summary_failed=summary_failed)
         self._fail_if_abandoned()
-        for ref, episode, text, episode_ids, summary in zip(refs, episodes, rendered, ids, summaries):
+        for ref, episode, text, episode_ids, summary in zip(refs, episodes, stored, ids, summaries):
             store.write_episode(
                 text, turn_first=episode.turn_first, turn_last=episode.turn_last,
                 ids=episode_ids, summary=summary, ref=ref,
@@ -597,6 +608,24 @@ class CtxpkgCompactionMixin:
             logger.debug("ctxpkg block log write failed", exc_info=True)
 
     # ── span → episodes ────────────────────────────────────────────────────
+
+    def _whole_span(self, whole: list[dict[str, Any]], pruned: list[dict[str, Any]], start: int,
+                    end: int) -> list[dict[str, Any]]:
+        """The un-pruned rows of ``pruned[start:end]``; the pruned rows themselves when the lists do not line up.
+
+        Both lists went through ``_drop_blank_echoes`` and the prune rewrites rows in place, so row *i* of one
+        is row *i* of the other. Should that ever not hold (a length, a role or a call id differs), the
+        episodes are cut from the pruned rows as before this change, and a WARNING says so.
+        """
+        span = pruned[start:end]
+        candidate = whole[start:end] if len(whole) == len(pruned) else None
+        if candidate is not None and all(
+                a.get("role") == b.get("role") and a.get("tool_call_id") == b.get("tool_call_id")
+                for a, b in zip(candidate, span)):
+            return candidate
+        logger.warning("ctxpkg: the un-pruned rows do not line up with the pruned ones (%d and %d); storing "
+                       "these episodes from the pruned rows", len(whole), len(pruned))
+        return span
 
     def _episodes_for_span(self, span: list[dict[str, Any]], settings: CtxpkgSettings,
                            store: EpisodeStore) -> list[Episode]:

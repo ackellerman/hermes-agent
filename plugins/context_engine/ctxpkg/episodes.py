@@ -144,9 +144,15 @@ def _render_message(message: dict[str, Any]) -> str:
     return f"{role}: " + "\n".join(bits) + "\n"
 
 
+def render_messages(messages: Iterable[dict[str, Any]]) -> str:
+    """Role-tagged text of *messages*: tool calls with their full arguments, each content as it stands."""
+    return "".join(_render_message(message) for message in messages)
+
+
 def render(episode: Episode) -> str:
-    """Role-tagged episode text: tool calls with their full arguments, tool results in full."""
-    return "".join(_render_message(message) for message in episode.messages)
+    """Role-tagged episode text: tool calls with their full arguments, and each tool result as the
+    episode's rows hold it. The compaction segments the un-pruned span, so that is the result in full."""
+    return render_messages(episode.messages)
 
 
 def _segments(turn: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
