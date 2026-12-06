@@ -38,6 +38,7 @@ KINDS = ("turn", "tool")
 DAY_SECONDS = 86_400.0
 # ``ctxpkg.expire_days``: how long an entry lives from its creation when nothing extends it.
 EXPIRE_DAYS = 30
+_OPEN_RETRY_SECONDS = 0.02
 
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS entries (
@@ -87,6 +88,10 @@ def connect(base: Path | str) -> sqlite3.Connection:
 
     Raises on any failure; ``add_entry`` and ``match`` are the fail-open callers. The file is created 0600
     before SQLite opens it, and SQLite gives the ``-wal`` and ``-shm`` files the same mode.
+
+    The first switch to WAL and the schema's creation are retried while the database is locked, for up to
+    the busy timeout: the busy handler does not cover ``PRAGMA journal_mode=WAL``, so two processes opening
+    a database that does not exist yet would otherwise lose a row.
     """
     base = Path(base)
     base.mkdir(parents=True, exist_ok=True)
@@ -94,15 +99,28 @@ def connect(base: Path | str) -> sqlite3.Connection:
     if not path.exists():
         with suppress(FileExistsError):
             os.close(os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, _FILE_MODE))
-    connection = sqlite3.connect(str(path), timeout=BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
-    try:
-        connection.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
-        connection.execute("PRAGMA journal_mode=WAL")
-        _ensure_schema(connection)
-    except BaseException:
-        connection.close()
-        raise
-    return connection
+    deadline = time.monotonic() + BUSY_TIMEOUT_MS / 1000.0
+    while True:
+        connection = sqlite3.connect(str(path), timeout=BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
+        try:
+            connection.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+            if str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
+                connection.execute("PRAGMA journal_mode=WAL")
+            _ensure_schema(connection)
+            return connection
+        except BaseException as exc:
+            connection.close()
+            if not is_locked_error(exc) or time.monotonic() >= deadline:
+                raise
+        time.sleep(_OPEN_RETRY_SECONDS)
+
+
+def is_locked_error(exc: BaseException) -> bool:
+    """True for SQLite's "database is locked" and "database is busy" errors."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    text = str(exc).lower()
+    return "locked" in text or "busy" in text
 
 
 def _ensure_schema(connection: sqlite3.Connection) -> None:
@@ -130,15 +148,20 @@ def _ensure_schema(connection: sqlite3.Connection) -> None:
 def add_entry(base: Path | str, *, lineage: str, ref: str, text: str, kind: str = "turn",
               created_at: float | None = None, expires_at: float | None = None,
               expire_days: float | None = None, summary: str = "",
-              ids: Iterable[str] = (), tool: str | None = None, archive: str | None = None) -> int | None:
+              ids: Iterable[str] = (), tool: str | None = None, archive: str | None = None,
+              outcome: dict[str, Any] | None = None) -> int | None:
     """Insert the entry row and its FTS row for one episode file; returns the entry id, or None on any error.
 
-    Never raises: an index error is logged at DEBUG. A row already present for ``(lineage, ref)`` is replaced
-    (its FTS row with it): the store refuses to overwrite an episode file, so such a row names a file that is
-    gone.
+    Never raises: an index error is logged at DEBUG. A caller that needs to know why passes a dict as
+    *outcome*: its ``status`` becomes ``ok``, ``locked`` (the busy timeout ran out) or ``error``.
 
-    Every entry is created with an expiry: *expires_at* when given, else ``created_at`` plus *expire_days*
-    (``EXPIRE_DAYS`` when None). Only ``life.mark(level="permanent")`` removes an expiry.
+    A row already present for ``(lineage, ref)`` keeps its id and its life (``created_at``, ``expires_at``,
+    ``flagged``, ``recalls``, ``last_recall_at``, ``skill``, and with the id its events); its text columns and
+    its FTS row are replaced, and its vector is cleared because it was made from the old text.
+
+    A new entry is created with an expiry: *expires_at* when given, else ``created_at`` plus *expire_days*
+    (``EXPIRE_DAYS`` when None). Only ``life.mark(level="permanent")`` removes an expiry. Its id is above
+    every id an event names, so the events of a swept entry never come to point at a new one.
     """
     try:
         if kind not in KINDS:
@@ -154,16 +177,26 @@ def add_entry(base: Path | str, *, lineage: str, ref: str, text: str, kind: str 
         with closing(connect(base)) as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
-                for (stale,) in connection.execute(
-                        "SELECT id FROM entries WHERE lineage=? AND ref=?", (lineage, ref)).fetchall():
-                    connection.execute("DELETE FROM entries_fts WHERE rowid=?", (stale,))
-                    connection.execute("DELETE FROM entries WHERE id=?", (stale,))
-                cursor = connection.execute(
-                    "INSERT INTO entries (lineage, ref, kind, created_at, expires_at, chars, summary, ids,"
-                    " tool, archive) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (lineage, ref, kind, created_at, float(expires_at), len(text), summary,
-                     json.dumps(id_list, ensure_ascii=False), tool, archive))
-                entry_id = int(cursor.lastrowid or 0)
+                ids_json = json.dumps(id_list, ensure_ascii=False)
+                known = connection.execute("SELECT id FROM entries WHERE lineage=? AND ref=?",
+                                           (lineage, ref)).fetchone()
+                if known is not None:
+                    entry_id = int(known[0])
+                    connection.execute("DELETE FROM entries_fts WHERE rowid=?", (entry_id,))
+                    connection.execute(
+                        "UPDATE entries SET kind=?, chars=?, summary=?, ids=?, tool=?, archive=?,"
+                        " embed_model=NULL, vector=NULL WHERE id=?",
+                        (kind, len(text), summary, ids_json, tool, archive, entry_id))
+                else:
+                    highest = connection.execute(
+                        "SELECT max(n) FROM (SELECT max(id) AS n FROM entries"
+                        " UNION ALL SELECT max(entry_id) FROM events)").fetchone()[0]
+                    entry_id = int(highest or 0) + 1
+                    connection.execute(
+                        "INSERT INTO entries (id, lineage, ref, kind, created_at, expires_at, chars, summary,"
+                        " ids, tool, archive) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (entry_id, lineage, ref, kind, created_at, float(expires_at), len(text), summary,
+                         ids_json, tool, archive))
                 connection.execute("INSERT INTO entries_fts (rowid, summary, ids, body) VALUES (?,?,?,?)",
                                    (entry_id, summary, " ".join(id_list), text))
                 connection.execute("COMMIT")
@@ -171,10 +204,14 @@ def add_entry(base: Path | str, *, lineage: str, ref: str, text: str, kind: str 
                 with suppress(sqlite3.Error):
                     connection.execute("ROLLBACK")
                 raise
+        if outcome is not None:
+            outcome["status"] = "ok"
         return entry_id
-    except Exception:
+    except Exception as exc:
         logger.debug("ctxpkg index write failed for %s/%s; the episode file is unaffected", lineage, ref,
                      exc_info=True)
+        if outcome is not None:
+            outcome["status"] = "locked" if is_locked_error(exc) else "error"
         return None
 
 

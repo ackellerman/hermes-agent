@@ -116,6 +116,9 @@ class EpisodeStore:
         self.root = Path(root)
         # ``ctxpkg.expire_days`` for the entries this store indexes; None is the index's default (30).
         self.expire_days: float | None = None
+        # Set by the first index write that ran into a locked database: the rest of this store object's
+        # writes (one compaction resolves one store) skip the index instead of waiting the timeout again.
+        self._index_locked = False
 
     @classmethod
     def for_session(cls, session_id: str | None, session_db: Any = None) -> EpisodeStore:
@@ -235,13 +238,26 @@ class EpisodeStore:
 
         ``index.add_entry`` already swallows and logs its own errors; the guard here also covers a failing
         import, so writing an episode never depends on the index.
+
+        A locked database costs its busy timeout once per store object: that write logs one WARNING and the
+        later ones are skipped (DEBUG). Their rows are missing until a reindex; the episode files are whole.
         """
         try:
             from . import index as _index
 
+            if self._index_locked:
+                _logger.debug("ctxpkg index skipped for %s/%s: it was locked earlier in this call",
+                              self.root.name, row.get("ref"))
+                return
+            outcome: dict[str, Any] = {}
             _index.add_entry(self.root.parent, lineage=self.root.name, ref=row["ref"], text=text,
                              created_at=row["created_at"], expire_days=self.expire_days,
-                             summary=row["summary"], ids=row["ids"])
+                             summary=row["summary"], ids=row["ids"], outcome=outcome)
+            if outcome.get("status") == "locked":
+                self._index_locked = True
+                _logger.warning(
+                    "ctxpkg index.db is locked: %s/%s was written but not indexed, and the index is skipped "
+                    "for the rest of this compaction", self.root.name, row.get("ref"))
         except Exception:
             _logger.debug("ctxpkg index hook failed for %s/%s", self.root.name, row.get("ref"), exc_info=True)
 
