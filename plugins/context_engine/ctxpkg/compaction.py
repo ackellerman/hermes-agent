@@ -66,6 +66,9 @@ DEFAULT_MAX_EPISODE_CHARS = 60_000
 DEFAULT_SUMMARY_MAX_CHARS = 300
 # ``ctxpkg.expire_days`` has no line in ``config_defaults.py``: its default lives here (and in ``index.py``).
 DEFAULT_EXPIRE_DAYS = 30
+# ``ctxpkg.offload_tokens``: the cold-edge floor. An idle interactive chat is compacted at the cache edge once
+# its last prompt reaches this many tokens (the engine reports twice this as ``threshold_tokens``).
+DEFAULT_OFFLOAD_TOKENS = 50_000
 # ``ctxpkg.view``: ``off`` keeps today's behaviour byte for byte; ``structured`` serves the request through
 # ``view.py``. ``ctxpkg.structure.*`` bounds what a pass may move and what its judge may write.
 VIEW_OFF = "off"
@@ -103,6 +106,7 @@ class CtxpkgSettings:
     max_episode_chars: int = DEFAULT_MAX_EPISODE_CHARS
     summary_max_chars: int = DEFAULT_SUMMARY_MAX_CHARS
     expire_days: int = DEFAULT_EXPIRE_DAYS
+    offload_tokens: int = DEFAULT_OFFLOAD_TOKENS
     embed: EmbedSettings = field(default_factory=EmbedSettings)
     view: str = VIEW_OFF
     debug: bool = DEFAULT_DEBUG
@@ -190,6 +194,7 @@ def load_settings() -> CtxpkgSettings:
         max_episode_chars=_coerce_int(block.get("max_episode_chars"), DEFAULT_MAX_EPISODE_CHARS, 1),
         summary_max_chars=_coerce_int(block.get("summary_max_chars"), DEFAULT_SUMMARY_MAX_CHARS, 1),
         expire_days=_coerce_int(block.get("expire_days"), DEFAULT_EXPIRE_DAYS, 1),
+        offload_tokens=_coerce_int(block.get("offload_tokens"), DEFAULT_OFFLOAD_TOKENS, 1),
         embed=read_embed_settings(block.get("embed")),
         view=view,
         debug=debug,

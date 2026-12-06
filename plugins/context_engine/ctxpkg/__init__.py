@@ -23,15 +23,19 @@ from __future__ import annotations
 import copy
 import json
 import logging
-from typing import Any
+from contextlib import contextmanager
+from typing import Any, Iterator
 
 from agent.context_compressor import ContextCompressor, _PRUNE_MIN_CHARS
 
-from .compaction import VIEW_STRUCTURED, CtxpkgCompactionMixin, load_settings
+from .compaction import DEFAULT_OFFLOAD_TOKENS, VIEW_STRUCTURED, CtxpkgCompactionMixin, load_settings
 from .episodes import message_text
 from .store import RECALL_REF_RE, EpisodeStore
 
 logger = logging.getLogger(__name__)
+
+# The engine's own trigger on a warm cache, in tokens: the warm figure is ``min(host trigger, WARM_CAP)``.
+WARM_CAP = 200_000
 
 
 class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
@@ -47,6 +51,9 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
     # before any session start named a platform. Only False changes anything: such a session takes the
     # built-in paths and writes nothing to the store. An engine no host ever started keeps the episode path.
     _scope_interactive: bool | None = None
+    # Depth of the warm-figure wrappers now open (``_warm_figure``): while above 0 the ``threshold_tokens``
+    # getter answers the warm figure instead of the reported level.
+    _warm_depth = 0
 
     def __init__(self, model: str = ""):
         super().__init__(model=model)
@@ -104,6 +111,62 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
     def _clamp_summary_target_ratio(ratio: float) -> float:
         """The clamp ``ContextCompressor.__init__`` applies to ``summary_target_ratio`` (:2841)."""
         return max(0.10, min(float(ratio), 0.80))
+
+    # ── the two levels ──────────────────────────────────────────────────────
+
+    def _host_threshold(self) -> int:
+        """The host's own trigger: what ``ContextCompressor`` derives and stores."""
+        return ContextCompressor.threshold_tokens.fget(self)
+
+    def _offload_tokens(self) -> int:
+        return int(getattr(getattr(self, "_view_settings", None), "offload_tokens", DEFAULT_OFFLOAD_TOKENS))
+
+    def _warm_threshold(self) -> int:
+        """The warm figure: the level this engine compacts from on a warm cache."""
+        return min(self._host_threshold(), WARM_CAP)
+
+    @property
+    def threshold_tokens(self) -> int:
+        """The level the host reads.
+
+        In an interactive session it is ``min(host trigger, 2 x ctxpkg.offload_tokens)``: the host's cache edge
+        compacts an idle chat from half of this figure, so the cold offload starts at ``offload_tokens``.
+        Inside ``update_from_response`` and ``should_compress_info`` it is the warm figure, so the anti-thrash
+        verdict and the engine's own trigger are judged at ``min(host trigger, WARM_CAP)``. In any other
+        session, and before ``on_session_start`` named the scope, it is the host's value.
+
+        A property, because the host re-derives and re-assigns the value (``update_model``, the cap, the aux
+        ceiling): a number set once would not hold.
+        """
+        host = self._host_threshold()
+        if self._scope_interactive is not True:
+            return host
+        if self._warm_depth > 0:
+            return min(host, WARM_CAP)
+        return min(host, 2 * self._offload_tokens())
+
+    @threshold_tokens.setter
+    def threshold_tokens(self, value: int) -> None:
+        self._threshold_tokens = value  # as the base stores it
+
+    @contextmanager
+    def _warm_figure(self) -> Iterator[None]:
+        """While open, ``threshold_tokens`` answers the warm figure (interactive sessions; a no-op otherwise)."""
+        self._warm_depth += 1
+        try:
+            yield
+        finally:
+            self._warm_depth -= 1
+
+    def update_from_response(self, usage: dict[str, Any]):
+        """The host's entry for real usage; the base's anti-thrash verdict is judged against the warm figure.
+
+        The verdict asks whether a compaction got the real prompt under ``threshold_tokens``. Read at the
+        reported level, a cold offload that leaves 100,000 to 200,000 tokens would count as ineffective and
+        two of them would block the warm cap.
+        """
+        with self._warm_figure():
+            return super().update_from_response(usage)
 
     # ── store ───────────────────────────────────────────────────────────────
 
@@ -252,19 +315,24 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
     # ── compaction and the backstop (the latch) ─────────────────────────────
 
     def should_compress_info(self, prompt_tokens: int | None = None) -> tuple[bool, str | None]:
-        """Judge the larger of the provider figure and the raw history's rough size, once latched.
+        """The engine's own trigger: the warm figure in an interactive session, the host's value otherwise.
+
+        Once the view latched, judge the larger of the provider figure and the raw history's rough size.
 
         The served view can be a fraction of the history, so the provider figure alone would never fire
         again; ``select_context`` records the raw estimate on every allowed request.
         """
-        if not self._structured_latch:
-            return super().should_compress_info(prompt_tokens)
-        base = prompt_tokens if prompt_tokens is not None else getattr(self, "last_prompt_tokens", 0)
-        try:
-            tokens = max(int(base or 0), int(self._rough_tokens or 0))
-        except (TypeError, ValueError):
-            tokens = base
-        return super().should_compress_info(tokens)
+        tokens = prompt_tokens
+        if self._structured_latch:
+            base = prompt_tokens if prompt_tokens is not None else getattr(self, "last_prompt_tokens", 0)
+            try:
+                tokens = max(int(base or 0), int(self._rough_tokens or 0))
+            except (TypeError, ValueError):
+                tokens = base
+        # The base compares with ``threshold_tokens``: inside the wrapper that is the warm figure, so an
+        # interactive session answers (False, None) below it and keeps the cooldown and block reasons above.
+        with self._warm_figure():
+            return super().should_compress_info(tokens)
 
     def compress(self, messages: list[dict[str, Any]], current_tokens: int | None = None,
                  focus_topic: str | None = None, force: bool = False, memory_context: str = "",
@@ -330,6 +398,8 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
         the attribute. A machine-paced session keeps the host's value.
         """
         self._read_scope(kwargs.get("platform"))
+        # The tail budget derives from ``threshold_tokens``, which the scope has just changed.
+        self._tail_token_budget = None
         super().on_session_start(session_id, **kwargs)
         if self._scope_interactive is True:
             self._micro_compact_enabled = False
