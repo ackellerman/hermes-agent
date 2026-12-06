@@ -353,6 +353,8 @@ class CtxpkgCompactionMixin:
         try:
             from . import embed as _embed
 
+            if store._index_locked:
+                return  # this compaction already waited once for a locked index: not a second time
             if settings.embed.enabled:
                 _embed.embed_missing(store.root.parent, settings.embed)
         except Exception:  # embeddings are an extra: a compaction never fails on them
@@ -364,8 +366,9 @@ class CtxpkgCompactionMixin:
             from . import sweep as _sweep
 
             store = store or self.store
-            _sweep.sweep(store.root.parent, now=self.store_clock(), session_id=self._session_id,
-                         keep_lineage=store.root.name)
+            if store._index_locked:
+                return  # this compaction already waited once for a locked index: not a second time
+            _sweep.sweep(store.root.parent, now=self.store_clock(), session_id=self._session_id)
         except Exception:  # a sweep must never cost a session start or a compaction
             logger.debug("ctxpkg sweep failed", exc_info=True)
 

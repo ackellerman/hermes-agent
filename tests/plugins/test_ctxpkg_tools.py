@@ -255,7 +255,7 @@ def test_an_expired_entry_gets_the_expired_answer_before_and_after_the_sweep(eng
             "error": f"{name} expired on {date(30)}"}
     assert _expiry(tmp_path, OTHER, ref) == day(30) and _events(tmp_path) == []
 
-    assert sweep_module.sweep(tmp_path / "ctxpkg", now=day(31), keep_lineage=MINE)["removed"] == 2
+    assert sweep_module.sweep(tmp_path / "ctxpkg", now=day(31))["removed"] == 2
     for name in (f"{OTHER}/{ref}", mine):
         assert _call(engine, "recall", ref=name) == {"error": f"{name} expired on {date(30)}"}
     # a ref that never existed is unknown, not expired

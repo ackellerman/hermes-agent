@@ -8,14 +8,14 @@ first recall                                ``max(current, now + expire_days)``,
 second and later recall                     ``max(current, now + LONG_DAYS)``
 ``mark(level="flag")``                      ``flagged = 1``, ``max(current, now + LONG_DAYS)``
 ``mark(level="permanent")``                 no expiry (``NULL``)
-``mark(level="normal", reason=...)``        ``now + expire_days``, ``flagged = 0``
+``mark(level="normal", reason=...)``        ``min(current, now + expire_days)``, ``flagged = 0``
 ``mark(..., skill="<name>")``               sets the skill pointer; the level is whatever ``level`` says
 ==========================================  =====================================================
 
-Lowering needs a reason of at least ``MIN_REASON_CHARS`` characters: every ``normal``, and a ``flag`` on a
-permanent entry (the only other way out of ``permanent``). The reason goes to ``events.reason`` with the old
-and the new expiry. Nothing here deletes: a degrade restarts the 30-day clock, so a wrong one is recoverable
-for 30 days.
+Lowering needs a reason of at least ``MIN_REASON_CHARS`` characters and ``MIN_REASON_WORDS`` distinct words:
+every ``normal``, and a ``flag`` on a permanent entry (the only other way out of ``permanent``). The reason
+goes to ``events.reason`` with the old and the new expiry. A degrade never lengthens a life: a permanent entry
+gets 30 days from now, any other keeps its expiry when that is sooner. Nothing here deletes.
 
 Reads filter on ``expires_at IS NULL OR expires_at > now``: an entry past its time is invisible to ``entry``,
 ``recall`` and ``mark`` (and to ``index.match``) before any sweep, and is never revived.
@@ -42,6 +42,8 @@ logger = logging.getLogger(__name__)
 # How long "longer" is: a second recall or a flag keeps an entry at least this many days. A constant, not a setting.
 LONG_DAYS = 90
 MIN_REASON_CHARS = 20
+# ... and at least this many distinct words (case ignored): whitespace or one repeated word is no reason.
+MIN_REASON_WORDS = 3
 LEVELS = ("flag", "permanent", "normal")
 # A skill pointer is a skill name (``plugin:skill`` for a plugin's), never a path.
 _SKILL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_:-]{0,63}")
@@ -80,6 +82,11 @@ def _event(connection: sqlite3.Connection, *, at: float, entry_id: int, session_
     connection.execute(
         "INSERT INTO events (at, entry_id, session_id, action, reason, detail) VALUES (?,?,?,?,?,?)",
         (at, entry_id, session_id, action, reason, json.dumps(detail, sort_keys=True)))
+
+
+def _is_reason(text: str) -> bool:
+    """The floor for a degrade reason: long enough, and more than a repeated word. Nothing judges its sense."""
+    return len(text) >= MIN_REASON_CHARS and len({word.lower() for word in text.split()}) >= MIN_REASON_WORDS
 
 
 def _gone(row: dict[str, Any] | None) -> dict[str, Any]:
@@ -185,11 +192,12 @@ def mark(base: Path | str, lineage: str, ref: str, level: str, *, reason: Any = 
                     return _gone(row)
                 old = row["expires_at"]
                 lowering = level == "normal" or (level == "flag" and old is None)
-                if lowering and len(reason_text) < MIN_REASON_CHARS:
+                if lowering and not _is_reason(reason_text):
                     connection.execute("ROLLBACK")
                     return {"status": "refused",
                             "error": f"lowering an entry to {level!r} needs a reason of at least "
-                                     f"{MIN_REASON_CHARS} characters saying why it is wrong or superseded"}
+                                     f"{MIN_REASON_CHARS} characters and {MIN_REASON_WORDS} distinct words "
+                                     "saying why it is wrong or superseded"}
                 long_from_now = moment + LONG_DAYS * _index.DAY_SECONDS
                 if level == "permanent":
                     new, flagged, action = None, int(row["flagged"]), "permanent"
@@ -197,7 +205,10 @@ def mark(base: Path | str, lineage: str, ref: str, level: str, *, reason: Any = 
                     new = long_from_now if old is None else max(old, long_from_now)
                     flagged, action = 1, "degrade" if lowering else "flag"
                 else:
-                    new, flagged, action = moment + _days(expire_days), 0, "degrade"
+                    # A degrade never lengthens a life: the earlier of what it had and 30 days from now.
+                    new = moment + _days(expire_days)
+                    new = new if old is None else min(old, new)
+                    flagged, action = 0, "degrade"
                 pointer = skill.strip() if isinstance(skill, str) else row["skill"]
                 connection.execute("UPDATE entries SET expires_at=?, flagged=?, skill=? WHERE id=?",
                                    (new, flagged, pointer, row["id"]))

@@ -108,7 +108,7 @@ def episode_file(base: Path | str, lineage: Any, ref: Any) -> Path | None:
     return path
 
 
-def connect(base: Path | str) -> sqlite3.Connection:
+def connect(base: Path | str, busy_timeout_ms: int | None = None) -> sqlite3.Connection:
     """Open (creating when missing) the seat's index and make sure the schema is there.
 
     Raises on any failure; ``add_entry`` and ``match`` are the fail-open callers. The file is created 0600
@@ -116,19 +116,21 @@ def connect(base: Path | str) -> sqlite3.Connection:
 
     The first switch to WAL and the schema's creation are retried while the database is locked, for up to
     the busy timeout: the busy handler does not cover ``PRAGMA journal_mode=WAL``, so two processes opening
-    a database that does not exist yet would otherwise lose a row.
+    a database that does not exist yet would otherwise lose a row. *busy_timeout_ms* replaces the default
+    ``BUSY_TIMEOUT_MS`` for this connection (the sweep waits far less than a write does).
     """
+    wait_ms = BUSY_TIMEOUT_MS if busy_timeout_ms is None else max(0, int(busy_timeout_ms))
     base = Path(base)
     base.mkdir(parents=True, exist_ok=True)
     path = index_path(base)
     if not path.exists():
         with suppress(FileExistsError):
             os.close(os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, _FILE_MODE))
-    deadline = time.monotonic() + BUSY_TIMEOUT_MS / 1000.0
+    deadline = time.monotonic() + wait_ms / 1000.0
     while True:
-        connection = sqlite3.connect(str(path), timeout=BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
+        connection = sqlite3.connect(str(path), timeout=wait_ms / 1000.0, isolation_level=None)
         try:
-            connection.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+            connection.execute(f"PRAGMA busy_timeout={wait_ms}")
             if str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
                 connection.execute("PRAGMA journal_mode=WAL")
             _ensure_schema(connection)

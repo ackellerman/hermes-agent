@@ -100,7 +100,7 @@ def test_on_day_31_the_sweep_removes_the_file_and_row_and_writes_an_expire_event
     result = sweep.sweep(_base(tmp_path), now=day(31), session_id="sess-1")
 
     assert result["status"] == "ok"
-    assert (result["removed"], result["refused"], result["failed"]) == (1, 0, 0)
+    assert result == {"status": "ok", "removed": 1, "refused": 0, "failed": 0}
     assert not (store.root / f"{old}.md").exists()
     assert (store.root / f"{young}.md").is_file()
     assert _rows(tmp_path) == [(LINEAGE_A, young)]
@@ -210,7 +210,7 @@ def test_a_lineage_directory_with_one_live_episode_keeps_all_its_files(tmp_path,
 
     result = sweep.sweep(_base(tmp_path), now=day(31))
 
-    assert result["removed"] == 1 and result["directories"] == 0
+    assert result["removed"] == 1
     # the lineage keeps its live episode and every bookkeeping file; only the expired episode file went
     assert sorted(path.name for path in store.root.iterdir()) == [
         "blocks.jsonl", f"{live}.md", "index.jsonl", "warm.json"]
@@ -220,7 +220,8 @@ def test_a_lineage_directory_with_one_live_episode_keeps_all_its_files(tmp_path,
     assert _tree(only_live.root) == before_b
 
 
-def test_a_lineage_directory_goes_when_its_last_episode_has_expired(tmp_path, monkeypatch):
+def test_a_lineage_directory_stays_when_its_last_episode_has_expired(tmp_path, monkeypatch):
+    """The review of step 5 (F1): the directory holds the lineage's ref numbers and blocks, so it is kept."""
     sweep = _sweep()
     store = _store(tmp_path, monkeypatch)
     _write(store, "oneword", created_day=0)
@@ -232,12 +233,12 @@ def test_a_lineage_directory_goes_when_its_last_episode_has_expired(tmp_path, mo
 
     result = sweep.sweep(_base(tmp_path), now=day(31))
 
-    assert (result["removed"], result["directories"]) == (2, 1)
-    assert not store.root.exists()
+    assert result["removed"] == 2
+    assert sorted(path.name for path in store.root.iterdir()) == ["blocks.jsonl", "index.jsonl", "warm.json"]
     assert other.root.is_dir()
     assert (_base(tmp_path) / "index.db").is_file()
     assert sorted(path.name for path in _base(tmp_path).iterdir() if not path.name.startswith("index.db")) == [
-        LINEAGE_B]
+        LINEAGE_A, LINEAGE_B]
 
 
 def test_a_directory_with_an_episode_the_index_does_not_know_is_kept(tmp_path, monkeypatch):
@@ -252,7 +253,7 @@ def test_a_directory_with_an_episode_the_index_does_not_know_is_kept(tmp_path, m
 
     result = sweep.sweep(_base(tmp_path), now=day(31))
 
-    assert (result["removed"], result["directories"]) == (2, 0)
+    assert result["removed"] == 2
     assert (store.root / "ep-0002.md").read_text() == "an episode from before the index existed"
     assert (store.root / "index.jsonl").is_file()
     # a directory holding anything but regular files is left alone, bookkeeping files and all
@@ -265,9 +266,9 @@ def test_the_running_sessions_lineage_directory_is_kept(tmp_path, monkeypatch):
     store = _store(tmp_path, monkeypatch)
     ref = _write(store, "oneword")
 
-    result = sweep.sweep(_base(tmp_path), now=day(31), keep_lineage=LINEAGE_A)
+    result = sweep.sweep(_base(tmp_path), now=day(31))
 
-    assert (result["removed"], result["directories"]) == (1, 0)
+    assert result["removed"] == 1
     assert not (store.root / f"{ref}.md").exists()
     assert (store.root / "index.jsonl").is_file()
 
@@ -433,6 +434,6 @@ def test_an_offload_sweeps_and_keeps_what_it_just_wrote(tmp_path, monkeypatch):
     written = engine.store.refs()
     assert written, "the compaction wrote no episode"
     assert not (old_store.root / f"{old_ref}.md").exists()
-    assert not old_store.root.exists()
+    assert (old_store.root / "index.jsonl").is_file()
     assert _rows(tmp_path) == [(LINEAGE_B, ref) for ref in written]
     assert [detail["ref"] for _, detail in _expire_events(tmp_path)] == [old_ref]
