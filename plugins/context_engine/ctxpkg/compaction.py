@@ -22,9 +22,10 @@ import copy
 import json
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable
 
+from agent.redact import redact_derived_text
 from agent.context_compressor import (
     _COMPACTION_TAIL_MARKER,
     _PRUNE_MIN_CHARS,
@@ -38,11 +39,17 @@ from .episodes import (
     STATE_NOTE_PREFIX,
     Episode,
     extract_ids,
+    leading_episodes,
     message_text,
     recall_ref,
+    redact_line,
     render,
+    render_messages,
     segment,
 )
+from .embed import EmbedSettings
+from .embed import read_settings as read_embed_settings
+from .offload import copy_shortened_rows
 from .store import EpisodeStore
 
 logger = logging.getLogger(__name__)
@@ -62,6 +69,11 @@ _ID_SUMMARY_RE = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{40}(?![0-9A-Za-z])|sa-[0-
 DEFAULT_WARM_TURNS = 8
 DEFAULT_MAX_EPISODE_CHARS = 60_000
 DEFAULT_SUMMARY_MAX_CHARS = 300
+# ``ctxpkg.expire_days`` has no line in ``config_defaults.py``: its default lives here (and in ``index.py``).
+DEFAULT_EXPIRE_DAYS = 30
+# ``ctxpkg.offload_tokens``: the cold-edge floor. An idle interactive chat is compacted at the cache edge once
+# its last prompt reaches this many tokens (the engine reports twice this as ``threshold_tokens``).
+DEFAULT_OFFLOAD_TOKENS = 50_000
 # ``ctxpkg.view``: ``off`` keeps today's behaviour byte for byte; ``structured`` serves the request through
 # ``view.py``. ``ctxpkg.structure.*`` bounds what a pass may move and what its judge may write.
 VIEW_OFF = "off"
@@ -98,6 +110,9 @@ class CtxpkgSettings:
     warm_turns: int = DEFAULT_WARM_TURNS
     max_episode_chars: int = DEFAULT_MAX_EPISODE_CHARS
     summary_max_chars: int = DEFAULT_SUMMARY_MAX_CHARS
+    expire_days: int | float = DEFAULT_EXPIRE_DAYS
+    offload_tokens: int = DEFAULT_OFFLOAD_TOKENS
+    embed: EmbedSettings = field(default_factory=EmbedSettings)
     view: str = VIEW_OFF
     debug: bool = DEFAULT_DEBUG
     structure: StructureSettings = StructureSettings()
@@ -114,6 +129,15 @@ def _strict_int(value: Any, minimum: int) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
         return None
     return value
+
+
+def _read_expire_days(raw: Any) -> int | float:
+    """``ctxpkg.expire_days``: a number of days from 1 to 3650; anything else (0, 0.5, 1e308, NaN, text) is
+    30 with a WARNING (``index.expire_days_value``)."""
+    from . import index as _index
+
+    days = _index.expire_days_value(raw)
+    return int(days) if days == int(days) else days
 
 
 def _read_view(raw: Any) -> tuple[str, bool]:
@@ -183,6 +207,9 @@ def load_settings() -> CtxpkgSettings:
         warm_turns=_coerce_int(block.get("warm_turns"), DEFAULT_WARM_TURNS, 0),
         max_episode_chars=_coerce_int(block.get("max_episode_chars"), DEFAULT_MAX_EPISODE_CHARS, 1),
         summary_max_chars=_coerce_int(block.get("summary_max_chars"), DEFAULT_SUMMARY_MAX_CHARS, 1),
+        expire_days=_read_expire_days(block.get("expire_days")),
+        offload_tokens=_coerce_int(block.get("offload_tokens"), DEFAULT_OFFLOAD_TOKENS, 1),
+        embed=read_embed_settings(block.get("embed")),
         view=view,
         debug=debug,
         structure=structure,
@@ -292,6 +319,9 @@ def mechanical_summary(episode: Episode, tool_names: Iterable[str]) -> str:
         if message.get("role") == "user":
             user_text = message_text(message)
             break
+    if not user_text and episode.leading:
+        # A leading episode (the rest of a turn that opened before the window) has no user row: its first text.
+        user_text = next((text for text in map(message_text, episode.messages) if text.strip()), "")
     head = " ".join(user_text.split())[:160].strip()
     tools = ", ".join(dict.fromkeys(name for name in tool_names if name))
     if tools:
@@ -317,7 +347,12 @@ class CtxpkgCompactionMixin:
     # ── public hooks ────────────────────────────────────────────────────────
 
     def on_session_start(self, session_id: str, **kwargs) -> None:
-        """Bind session state (``super()`` first), then re-register every stored block as a cache anchor."""
+        """Bind session state (``super()`` first), then re-register every stored block as a cache anchor.
+
+        Nothing here writes to the store, and the sweep does not run here: a review or ``/btw`` fork is
+        started on its parent's session id and platform, and is only known as a fork by the bind that
+        follows this call. The sweep runs from ``compress`` and from the cold pass, when the scope is final.
+        """
         super().on_session_start(session_id, **kwargs)
         try:
             from agent.prompt_cache_boundary import register_cache_anchor
@@ -326,6 +361,45 @@ class CtxpkgCompactionMixin:
                 register_cache_anchor(text)
         except Exception:  # an anchor miss costs one cache write, never the session
             logger.debug("ctxpkg anchor re-registration failed", exc_info=True)
+
+    @staticmethod
+    def store_clock() -> float:
+        """The clock of the store's life: recall, mark, search and the sweep read it.
+
+        It is the view's clock (``view.now_epoch``), which stamps the episodes a structured pass writes, so
+        an entry is never judged by another clock than the one that created it. A test replaces it on the
+        instance.
+        """
+        from . import view as view_module
+
+        return float(view_module.now_epoch())
+
+    def _embed_missing(self, store: EpisodeStore, settings: CtxpkgSettings) -> None:
+        """Give the rows that have no vector one (``embed.py``: at most 20, 5 s each and 5 s in all, stops at
+        a failure; what is left is taken by the next compaction)."""
+        try:
+            from . import embed as _embed
+
+            if store._index_locked:
+                return  # this compaction already waited once for a locked index: not a second time
+            if settings.embed.enabled:
+                _embed.embed_missing(store.root.parent, settings.embed)
+        except Exception:  # embeddings are an extra: a compaction never fails on them
+            logger.debug("ctxpkg embed_missing failed", exc_info=True)
+
+    def _sweep_store(self, store: EpisodeStore | None = None) -> None:
+        """Run the store's sweep (``sweep.py``: at most once in 24 hours per seat); never raises."""
+        try:
+            from . import sweep as _sweep
+
+            if getattr(self, "_scope_interactive", None) is False:
+                return  # a machine-paced session writes nothing to the store, and deletes nothing
+            store = store or self.store
+            if store._index_locked:
+                return  # this compaction already waited once for a locked index: not a second time
+            _sweep.sweep(store.root.parent, now=self.store_clock(), session_id=self._session_id)
+        except Exception:  # a sweep must never cost a session start or a compaction
+            logger.debug("ctxpkg sweep failed", exc_info=True)
 
     def compress(
         self, messages: list[dict[str, Any]], current_tokens: int | None = None,
@@ -342,6 +416,8 @@ class CtxpkgCompactionMixin:
         from agent.conversation_compression import _raise_if_stale_attempt
 
         _raise_if_stale_attempt(self)
+        # Why this call cut nothing, for the engine's net: set by the two structural no-ops below.
+        self._episode_no_op = None
         telemetry = self._begin_compress_attempt(current_tokens, force)
         telemetry["has_focus_topic"] = bool(focus_topic)
         # Resolved once: a compaction child row may not exist yet at the moment of a rotation.
@@ -371,15 +447,26 @@ class CtxpkgCompactionMixin:
                 "reference blocks and the protected tail",
                 n_messages,
             )
+            self._episode_no_op = "no_compressible_window"
             return canonical_messages
 
         span = messages[compress_start:compress_end]
         turn = store.current_turn()
         warm_pairs = self._warm_recall_pairs(span, store, turn, settings.warm_turns)
-        episodes = self._episodes_for_span(span, settings, store)
+        # A seat on ``ctxpkg.view: structured`` gets the compressed list of the plugin before the store
+        # (31eb74209e8), row for row: its episodes are cut from the pruned span, with no leading episode,
+        # its lines carry that text's size and ids, its head ends at ``head_end``, and no tool copy takes
+        # a ref. What is new for it stays out of the prompt: the index row, and the rows that plugin
+        # dropped, which go in front of the first episode's file.
+        as_base = settings.view == VIEW_STRUCTURED
+        # Under ``view: off`` episodes are cut ONCE, from the un-pruned rows of the span, so a file holds
+        # each tool result whole. Head, tail and every token boundary above stay on the pruned list.
+        whole_span = span if as_base else self._whole_span(
+            canonical_messages, messages, compress_start, compress_end)
+        episodes = self._episodes_for_span(whole_span, settings, store, leading=not as_base)
         if not episodes:
-            # The window holds only the leftover rows of a turn whose head is protected: nothing to cut
-            # into episodes, and writing a block with no lines would spend a compaction for no reclaim.
+            # Nothing to store: the window holds only the engine's own rows or recall pairs an earlier
+            # compaction moved forward (on a structured seat: no user turn). The rows stay in the prompt.
             self._record_compression_regions(
                 head_messages=messages[:head_end], middle_messages=span, tail_messages=messages[compress_end:],
             )
@@ -388,30 +475,68 @@ class CtxpkgCompactionMixin:
                 f"the window {compress_start}-{compress_end} holds no user turn to cut into an episode",
                 n_messages,
             )
+            self._episode_no_op = "no_episode_in_span"
             return canonical_messages
-        rendered = [render(episode) for episode in episodes]
-        ids = [extract_ids(text) for text in rendered]
+        # Each episode is rendered twice from the same messages. ``rendered`` is the rows as the prune left
+        # them: the summariser's input, so the flash prompt does not grow, and the source of a line's ids,
+        # so a reference block does not grow with the size of a tool result (at most ``MAX_IDS`` a line,
+        # what the plugin printed before the store). ``stored`` is the file, through the host's strict
+        # redaction for text that outlives a compaction: the rows whole under ``view: off``.
+        if as_base:
+            rendered = [render(episode) for episode in episodes]
+            stored = [redact_derived_text(text) for text in rendered]
+            sizes = [len(text) for text in rendered]
+            stored_ids = [extract_ids(text) for text in stored]
+            ids = [extract_ids(text) for text in rendered]
+            # Optional: a failure here costs the dropped rows, never the compaction (a structured seat has no net).
+            try:
+                dropped = self._rows_the_base_dropped(
+                    canonical_messages, messages, head_end, compress_start, compress_end)
+            except Exception:
+                logger.warning("ctxpkg could not store the rows the compaction drops; the episodes are written "
+                               "without them", exc_info=True)
+                dropped = ""
+            stored[0] = dropped + stored[0]
+        else:
+            pruned_row = {id(whole): pruned for whole, pruned in zip(whole_span, span)}
+            stored = [redact_derived_text(render(episode)) for episode in episodes]
+            rendered = [render_messages(pruned_row.get(id(message), message) for message in episode.messages)
+                        for episode in episodes]
+            sizes = [len(text) for text in stored]
+            stored_ids = ids = [extract_ids(redact_derived_text(text)) for text in rendered]
         # Refs are named in the summariser's prompt, so they are reserved before the call and handed to
         # write_episode, which refuses a ref that already names a file.
         refs = store.take_refs(len(episodes))
         summaries, summary_failed = self._episode_summaries(refs, episodes, rendered, ids, settings)
+        if not as_base:
+            # Flash-written or mechanical, a summary is redacted before the block line sees it. (The store
+            # redacts every summary it is handed, so a structured seat's index holds it redacted too.)
+            summaries = [redact_line(summary) for summary in summaries]
         first_ref, last_ref = refs[0], refs[-1]
         lines = [
-            block_line(ref, episode.turn_first, episode.turn_last, len(text), summary, episode_ids)
-            for ref, episode, text, summary, episode_ids in zip(refs, episodes, rendered, summaries, ids)
+            block_line(ref, episode.turn_first, episode.turn_last, size, summary, episode_ids)
+            for ref, episode, size, summary, episode_ids in zip(refs, episodes, sizes, summaries, ids)
         ]
         # The state note is the second flash call, and it is taken here, before the first write: a
         # compaction the host abandoned while that call was in flight writes neither the episodes nor
         # the block (``_fail_if_abandoned`` below).
         note = self._state_letter(messages, lines, summary_failed=summary_failed)
         self._fail_if_abandoned()
-        for ref, episode, text, episode_ids, summary in zip(refs, episodes, rendered, ids, summaries):
+        for ref, episode, text, episode_ids, summary in zip(refs, episodes, stored, stored_ids, summaries):
             store.write_episode(
                 text, turn_first=episode.turn_first, turn_last=episode.turn_last,
                 ids=episode_ids, summary=summary, ref=ref,
             )
+        # A tool result outside the window stays in the prompt as the prune above left it: its original is
+        # copied, or it would be in no entry and not in the prompt.
+        if not as_base:
+            copy_shortened_rows(store, canonical_messages, messages, range(compress_start, compress_end))
 
-        compressed = self._assemble_head(messages, head_end)
+        # The head runs to the window's start: when ``protect_first_n`` ends inside a tool group, the results
+        # that answer the head's last call stay with it, as in the built-in compaction. Cut at ``head_end``
+        # (a structured seat, as before the store) the host strips the unanswered calls from the head, and
+        # those results are in the first episode's file (``_rows_the_base_dropped``).
+        compressed = self._assemble_head(messages, head_end if as_base else compress_start)
         # The block is a user message, so a head whose last *template-visible* role is user needs the
         # filler first: a strict-alternation template counts neither role:tool nor assistant(tool_calls),
         # so "head ends with a tool result" reads as user → user. Same rule as the base's summary role.
@@ -431,9 +556,12 @@ class CtxpkgCompactionMixin:
         compressed.extend(tail)
 
         self._register_block(store, new_block)
-        return self._finalize_compressed(
+        result = self._finalize_compressed(
             compressed, canonical_messages, n_messages, spare_pending_images, pruned_count,
         )
+        self._embed_missing(store, settings)
+        self._sweep_store(store)
+        return result
 
     # ── protection between compactions ──────────────────────────────────────
 
@@ -539,21 +667,85 @@ class CtxpkgCompactionMixin:
 
     # ── span → episodes ────────────────────────────────────────────────────
 
-    def _episodes_for_span(self, span: list[dict[str, Any]], settings: CtxpkgSettings,
-                           store: EpisodeStore) -> list[Episode]:
-        """The span's turns as episodes, with the engine's own rows and pre-turn leftovers dropped."""
+    def _whole_span(self, whole: list[dict[str, Any]], pruned: list[dict[str, Any]], start: int,
+                    end: int) -> list[dict[str, Any]]:
+        """The un-pruned rows of ``pruned[start:end]``; the pruned rows themselves when the lists do not line up.
+
+        Both lists went through ``_drop_blank_echoes`` and the prune rewrites rows in place, so row *i* of one
+        is row *i* of the other. Should that ever not hold (a length, a role or a call id differs), the
+        episodes are cut from the pruned rows as before this change, and a WARNING says so.
+        """
+        span = pruned[start:end]
+        candidate = whole[start:end] if len(whole) == len(pruned) else None
+        if candidate is not None and all(
+                a.get("role") == b.get("role") and a.get("tool_call_id") == b.get("tool_call_id")
+                for a, b in zip(candidate, span)):
+            return candidate
+        logger.warning("ctxpkg: the un-pruned rows do not line up with the pruned ones (%d and %d); storing "
+                       "these episodes from the pruned rows", len(whole), len(pruned))
+        return span
+
+    def _rows_the_base_dropped(self, whole: list[dict[str, Any]], pruned: list[dict[str, Any]], head_end: int,
+                               start: int, end: int) -> str:
+        """For a structured seat: the redacted text of the rows its compaction takes out of the prompt and
+        puts in no episode, to go in front of the first episode's file.
+
+        They are the tool results between ``head_end`` and the window's start, and the window's rows before
+        its first user row. The plugin before the store lost them; here they change no ref, no line and no
+        row of the prompt, and ``recall`` of the first episode returns them.
+        """
+        rows = self._whole_span(whole, pruned, head_end, end)
+        leading, _turns = self._split_span(rows[start - head_end:])
+        text = "".join(render(episode) for episode in leading_episodes(
+            rows[:start - head_end] + leading, max_chars=0))
+        return redact_derived_text(text) if text else ""
+
+    def _split_span(self, span: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """``(leading rows, rows from the first user row on)`` of *span*, the engine's own rows dropped.
+
+        A recall pair an earlier compaction moved forward is not among the leading rows: its text is an
+        entry already.
+        """
+        leading: list[dict[str, Any]] = []
         messages: list[dict[str, Any]] = []
         started = False
         for message in span:
             if is_state_note(message) or is_state_filler(message):
                 continue
             if not started and message.get("role") != "user":
-                continue  # nothing before the span's first user message can open an episode
+                if not (self._recall_ref_of(message, span) and (
+                        message.get("role") == "tool" or not message_text(message).strip())):
+                    leading.append(message)
+                continue
             started = True
             messages.append(message)
-        if not messages:
+        return leading, messages
+
+    def _episodes_for_span(self, span: list[dict[str, Any]], settings: CtxpkgSettings,
+                           store: EpisodeStore, leading: bool = True) -> list[Episode]:
+        """The span's turns as episodes, with the engine's own rows dropped.
+
+        The rows before the span's first user row are the rest of a turn that opened before the window (in
+        the protected head, or in the tail an earlier compaction kept). They leave the prompt with the
+        span, so they are a leading episode, numbered as the turn before the first one cut here. A window
+        with no user row at all (one user row followed by sixty tool rounds) is stored the same way: its
+        rows are that leading episode, and they are not left to the built-in summary.
+
+        With ``leading=False`` (a structured seat) the rows before the first user row open no episode and
+        a window with no user row gives none, as before the store.
+        """
+        before, messages = self._split_span(span)
+        if not leading:
+            if not messages:
+                return []
+            return segment(messages, max_chars=settings.max_episode_chars, first_turn=store.next_turn())
+        if not messages and not before:
             return []
-        return segment(messages, max_chars=settings.max_episode_chars, first_turn=store.next_turn())
+        first_turn = store.next_turn()
+        episodes = leading_episodes(before, max_chars=settings.max_episode_chars, turn=max(0, first_turn - 1))
+        if not messages:
+            return episodes
+        return episodes + segment(messages, max_chars=settings.max_episode_chars, first_turn=first_turn)
 
     def _warm_recall_pairs(self, span: list[dict[str, Any]], store: EpisodeStore, turn: int,
                            warm_turns: int) -> list[dict[str, Any]]:

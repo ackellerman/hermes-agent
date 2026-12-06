@@ -1,0 +1,50 @@
+{
+ "falcor": {
+  "cold_pass": {
+   "count": 0,
+   "same_list": true
+  },
+  "latched_compress": {
+   "rows": 39,
+   "sha256": "40425fdc452970c0f6ae2447945e4fdf3834fcdff5d02f9151962c93126fd380"
+  },
+  "micro_compact_enabled": true,
+  "should_compress": [
+   false,
+   false,
+   true,
+   true
+  ],
+  "threshold_after": 300000,
+  "threshold_tokens": 300000,
+  "tools_include_recall": true,
+  "unlatched_compress": {
+   "rows": 17,
+   "sha256": "620e50a2ab740e3f04e1361d1ab8ce54c4e2da630191d86203c6101685a1aef9"
+  }
+ },
+ "spark": {
+  "cold_pass": {
+   "count": 0,
+   "same_list": true
+  },
+  "latched_compress": {
+   "rows": 39,
+   "sha256": "40425fdc452970c0f6ae2447945e4fdf3834fcdff5d02f9151962c93126fd380"
+  },
+  "micro_compact_enabled": false,
+  "should_compress": [
+   false,
+   false,
+   false,
+   true
+  ],
+  "threshold_after": 500000,
+  "threshold_tokens": 500000,
+  "tools_include_recall": true,
+  "unlatched_compress": {
+   "rows": 17,
+   "sha256": "620e50a2ab740e3f04e1361d1ab8ce54c4e2da630191d86203c6101685a1aef9"
+  }
+ }
+}

@@ -195,9 +195,11 @@ def test_split_turn_makes_several_episodes_with_one_turn_number(tmp_path, monkey
 
 
 def test_short_transcript_is_a_structural_no_op(tmp_path, monkeypatch):
-    """Too few messages to compress: the transcript comes back untouched and nothing is written."""
+    """Too few messages to compress (head and tail hold them all): the transcript comes back untouched
+    and nothing is written."""
     engine = _engine(tmp_path, monkeypatch)
-    messages = _transcript(1)
+    messages = [_msg("system", "You are a test driver."), _msg("user", "hello, are you there?"),
+                _msg("assistant", "yes: tell me the first step")]
     out = _compress(engine, messages, monkeypatch)
     assert out == messages
     assert engine.store.index() == [] and engine.compression_count == 0
@@ -527,10 +529,16 @@ def test_second_compaction_numbers_turns_onward(tmp_path, monkeypatch):
     assert len(rows) > len(first_rows), "the second compaction wrote no episode"
 
     resume = first_rows[-1]["turn_last"] + 1
-    assert rows[len(first_rows)]["turn_first"] == resume
+    # the first compaction's tail kept the rest of its last turn: that is the second one's leading episode,
+    # under the number of the turn it belongs to; the turns cut after it carry on from there
+    leading, onward = rows[len(first_rows)], rows[len(first_rows) + 1]
+    assert leading["turn_first"] == leading["turn_last"] == resume - 1
+    assert not engine.store.read(leading["ref"]).startswith("user: ")
+    assert onward["turn_first"] == resume
     assert rows[-1]["turn_first"] > first_rows[-1]["turn_last"]
     newest_block = _text(second[_block_indexes(second)[-1]])
-    assert f"{rows[len(first_rows)]['ref']} · turns {resume}-" in newest_block
+    assert f"{leading['ref']} · turns {resume - 1}-" in newest_block
+    assert f"{onward['ref']} · turns {resume}-" in newest_block
 
 
 # ── summaries: the cap, the opening, the per-ref fallbacks ─────────────────
@@ -580,7 +588,8 @@ def test_summaries_cut_at_the_cap(tmp_path, monkeypatch):
 
 
 def test_mechanical_summary_opens_with_160_chars(tmp_path, monkeypatch):
-    """The mechanical opening is the turn's first 160 characters, not a shorter prefix."""
+    """The mechanical opening is the turn's first 160 characters, not a shorter prefix. The leading episode
+    has no user row: its line opens with its own first text."""
     engine = _engine(tmp_path, monkeypatch)
     opening = "z" * 400
     messages = [dict(message) for message in _transcript(10)]
@@ -594,7 +603,8 @@ def test_mechanical_summary_opens_with_160_chars(tmp_path, monkeypatch):
     _compress(engine, messages, monkeypatch, llm=boom)
     rows = engine.store.index()
     assert rows, "the failing summariser still wrote episodes"
-    for row in rows:
+    assert rows[0]["turn_first"] == 0 and rows[0]["summary"].startswith("result 1-1 ")
+    for row in rows[1:]:
         assert row["summary"].startswith(opening[:160]), repr(row["summary"][:200])
 
 

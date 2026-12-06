@@ -536,7 +536,8 @@ def test_tail_verbatim(tmp_path, monkeypatch):
 
 
 def test_episode_files_written_for_span(tmp_path, monkeypatch):
-    """One file per turn in the span, numbered session-wide, holding the tool calls and their results."""
+    """One file per turn in the span, numbered session-wide, holding the tool calls and their results; and
+    before them one for the rows of turn 1 that the protected head does not hold (the final review's F1)."""
     engine = _engine(tmp_path, monkeypatch)
     messages = _transcript(10)
     # Every user turn the window holds becomes exactly one episode: a dropped or duplicated turn is a loss.
@@ -551,16 +552,17 @@ def test_episode_files_written_for_span(tmp_path, monkeypatch):
     refs = engine.store.refs()
     assert refs and refs[0] == "ep-0001"
     assert refs == [f"ep-{number:04d}" for number in range(1, len(refs) + 1)]
-    assert len(refs) == len(span_users), "one episode per user turn in the span"
+    assert len(refs) == len(span_users) + 1, "one episode per user turn in the span, after the leading one"
     rows = engine.store.index()
-    assert [row["turn_first"] for row in rows] == list(range(1, len(rows) + 1))
+    assert [row["turn_first"] for row in rows] == list(range(len(rows)))
     assert all(row["turn_first"] == row["turn_last"] for row in rows)
-    for ref in refs:
+    assert engine.store.read(refs[0]).startswith("assistant: "), "the leading episode is the rest of turn 1"
+    for ref in refs[1:]:
         text = engine.store.read(ref)
         assert text.startswith("user: "), "an episode opens on a user turn"
         assert "[tool_call terminal(" in text and "\ntool: result " in text
         assert text.count("\nuser: ") == 0, "one episode is one turn"
     block = _text(out[_block_indexes(out)[0]]) if _block_indexes(out) else ""
     assert block, "a compaction emits a reference block"
-    assert all(text in block for text in (f"{refs[0]} · turns 1-1", "chars · ", "ids: "))
+    assert all(text in block for text in (f"{refs[0]} · turns 0-0", f"{refs[1]} · turns 1-1", "chars · ", "ids: "))
     assert len(refs) < 10, "the protected tail's turns are not episodes"

@@ -56,6 +56,8 @@ class Episode:
     messages: list[dict[str, Any]] = field(default_factory=list)
     turn_first: int = 1
     turn_last: int = 1
+    #: The rest of a turn whose opening is not in the window (``leading_episodes``): it has no user row.
+    leading: bool = False
 
 
 def message_text(message: Any) -> str:
@@ -144,9 +146,29 @@ def _render_message(message: dict[str, Any]) -> str:
     return f"{role}: " + "\n".join(bits) + "\n"
 
 
+def redact_line(text: Any) -> str:
+    """A summary (or any short line derived from the transcript) through the host's strict redaction.
+
+    The summariser may quote a credential, and the mechanical line is the user's own opening words: both go
+    to ``blocks.jsonl``, ``index.jsonl``, ``index.db`` and the embedding input, so both pass
+    ``agent.redact.redact_derived_text`` first, as the stored episode text does.
+    """
+    if not isinstance(text, str) or not text:
+        return ""
+    from agent.redact import redact_derived_text
+
+    return redact_derived_text(text)
+
+
+def render_messages(messages: Iterable[dict[str, Any]]) -> str:
+    """Role-tagged text of *messages*: tool calls with their full arguments, each content as it stands."""
+    return "".join(_render_message(message) for message in messages)
+
+
 def render(episode: Episode) -> str:
-    """Role-tagged episode text: tool calls with their full arguments, tool results in full."""
-    return "".join(_render_message(message) for message in episode.messages)
+    """Role-tagged episode text: tool calls with their full arguments, and each tool result as the
+    episode's rows hold it. The compaction segments the un-pruned span, so that is the result in full."""
+    return render_messages(episode.messages)
 
 
 def _segments(turn: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
@@ -199,6 +221,21 @@ def segment(messages: Iterable[dict[str, Any]], max_chars: int = DEFAULT_MAX_EPI
         for part in _split_turn(turn, max_chars):
             episodes.append(Episode(messages=part, turn_first=number, turn_last=number))
     return episodes
+
+
+def leading_episodes(messages: Iterable[dict[str, Any]], max_chars: int = DEFAULT_MAX_EPISODE_CHARS,
+                     turn: int = 0) -> list[Episode]:
+    """The rows of a window that come before its first user row, as episodes of turn *turn*.
+
+    They are the rest of a turn whose opening is not in the window: it is in the protected head, or an
+    earlier compaction stored it and kept these rows in its tail. One episode, split like any turn over
+    *max_chars*; none when nothing is left after the engine's own rows are dropped.
+    """
+    prepared = _prepare(messages)
+    if not prepared:
+        return []
+    return [Episode(messages=part, turn_first=turn, turn_last=turn, leading=True)
+            for part in _split_turn(prepared, max_chars)]
 
 
 def extract_ids(text: str) -> list[str]:

@@ -10,6 +10,10 @@ Layout, under ``<HERMES_HOME>/ctxpkg/<compression-lineage root>/`` (mode 0700):
 * ``warm.json`` — the turn counter and each ref's last-use turn; ``recall`` and a mention in the assistant text of
   a finished turn renew it.
 
+Beside the lineage directories, ``<HERMES_HOME>/ctxpkg/index.db`` is the seat's index (``index.py``): every
+``write_episode`` of every lineage adds one entry row and one full-text row there. It is fail-open: an index
+error is logged at DEBUG and the episode is written all the same.
+
 The lineage root is the same walk ``agent/prompt_cache_scope.py`` uses, so a compaction that rotates the physical
 session id keeps writing to one store. It is that walk only: a ``--source tool`` rotation root
 (``prompt_cache_scope.conversation_id`` follows it) is not followed here, so a tool-source gateway that rotates
@@ -20,6 +24,7 @@ serialises the ``warm.json`` read-modify-write between ``recall``'s tool thread 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import tempfile
@@ -31,6 +36,7 @@ from typing import Any, Iterable
 
 from hermes_constants import get_hermes_home
 
+_logger = logging.getLogger(__name__)
 # A ref is exactly ep-<four ASCII digits>; ``[0-9]`` because ``\d`` also matches non-ASCII digits.
 RECALL_REF_RE = re.compile(r"ep-[0-9]{4}")
 # A session id becomes one path component under ``<home>/ctxpkg/``: only these characters, and never "." or "..".
@@ -102,12 +108,41 @@ def split_parts(text: str, limit: int = MAX_PART_CHARS) -> list[str]:
         parts.append("".join(current))
     return parts or [""]
 
+# How long a locked ``index.db`` is remembered: for this long no index write, sweep or embedding pass waits
+# for it again.
+INDEX_LOCK_MEMORY_SECONDS = 60.0
+
+
+def _monotonic() -> float:
+    return time.monotonic()
+
 
 class EpisodeStore:
     """The on-disk episode store for one compression lineage."""
 
     def __init__(self, root: Path):
         self.root = Path(root)
+        # ``ctxpkg.expire_days`` for the entries this store indexes; None is the index's default (30).
+        self.expire_days: float | None = None
+        # The session whose writes this store takes: it is the ``session_id`` of each entry's ``offload``
+        # event (``index.add_entry``). The engine sets it; a store with none writes no event.
+        self.session_id: str | None = None
+        # When an index write last ran into a locked database (``{"until": monotonic seconds}``). While it
+        # holds, writes skip the index instead of waiting the timeout again. The engine hands every store
+        # it resolves the same dict, so the memory outlives one store object; a store alone keeps its own.
+        self._lock_memory: dict[str, float] = {"until": 0.0}
+
+    @property
+    def _index_locked(self) -> bool:
+        return self._lock_memory.get("until", 0.0) > _monotonic()
+
+    @_index_locked.setter
+    def _index_locked(self, value: bool) -> None:
+        self._lock_memory["until"] = _monotonic() + INDEX_LOCK_MEMORY_SECONDS if value else 0.0
+
+    def _note_index_locked(self) -> None:
+        """Remember for ``INDEX_LOCK_MEMORY_SECONDS`` that the index was locked."""
+        self._index_locked = True
 
     @classmethod
     def for_session(cls, session_id: str | None, session_db: Any = None) -> EpisodeStore:
@@ -157,13 +192,17 @@ class EpisodeStore:
             return f"ep-{self._next_number_locked():04d}"
 
     def _next_number_locked(self) -> int:
-        """One above both the highest stored episode and the highest ref this process has reserved.
+        """One above the highest stored episode, the highest indexed one and the highest ref reserved here.
 
         Caller holds ``_WARM_LOCK``: reading the directory and the reservation table must be one step, or
         two writers can each see the same highest number.
         """
         highest = _REF_RESERVATIONS.get(str(self.root), 0)
-        for ref in self.refs():
+        # ``index.jsonl`` too: the sweep removes an expired episode's file and leaves its row here, and a
+        # number that a reference block in some prompt still names must never be handed out again.
+        indexed = [row.get("ref") for row in self.index()]
+        for ref in [*self.refs(), *(ref for ref in indexed if isinstance(ref, str)
+                                    and RECALL_REF_RE.fullmatch(ref))]:
             with suppress(ValueError):
                 highest = max(highest, int(ref.rsplit("-", 1)[1]))
         return highest + 1
@@ -188,8 +227,16 @@ class EpisodeStore:
     # ── episodes ────────────────────────────────────────────────────────────
 
     def write_episode(self, text: str, *, turn_first: int, turn_last: int, ids: Iterable[str] = (),
-                      summary: str = "", created_at: float | None = None, ref: str | None = None) -> str:
+                      summary: str = "", created_at: float | None = None, ref: str | None = None,
+                      kind: str = "turn", tool: str | None = None, archive: str | None = None,
+                      sha: str | None = None) -> str:
         """Write one episode (atomically) and append its index row; returns its ref.
+
+        ``kind="tool"`` is the copy of one tool result (``offload.py``): its row also carries ``kind``,
+        ``tool`` and ``archive`` (the path the host's stub names), ``sha`` when given (the content hash the
+        cold-prune copy compares), and it takes no part in turn numbering.
+
+        The summary passes the host's redaction here whoever the caller is (``episodes.redact_line``).
 
         Allocation, the existence check and the write are one step under the store's in-process lock, so
         two writers in one process (a compaction and a recall) cannot take the same ref. A ``ref`` handed
@@ -197,6 +244,9 @@ class EpisodeStore:
         silent overwrite lost an episode when two compactions took the same ref. Cross-process writers are
         out of scope: nothing but one gateway writes a store.
         """
+        from .episodes import redact_line
+
+        summary = redact_line(summary)
         self.ensure()
         with _WARM_LOCK:
             if ref is None:
@@ -213,8 +263,44 @@ class EpisodeStore:
                 "ids": list(ids),
                 "summary": summary,
             }
+            if kind != "turn":
+                row.update({"kind": kind, "tool": tool, "archive": archive})
+                if sha:
+                    row["sha"] = sha
             self._append_index(row)
+        # Outside the lock: the seat index has its own (SQLite) locking and a 5-second busy timeout.
+        self._index_entry(row, text)
         return ref
+
+    def _index_entry(self, row: dict[str, Any], text: str) -> None:
+        """Insert the episode into the seat index ``<home>/ctxpkg/index.db``; never raises.
+
+        ``index.add_entry`` already swallows and logs its own errors; the guard here also covers a failing
+        import, so writing an episode never depends on the index.
+
+        A locked database costs its busy timeout once in ``INDEX_LOCK_MEMORY_SECONDS``: that write logs one
+        WARNING and the later ones are skipped (DEBUG). Their rows are missing until a reindex; the episode files are whole.
+        """
+        try:
+            from . import index as _index
+
+            if self._index_locked:
+                _logger.debug("ctxpkg index skipped for %s/%s: it was locked a moment ago",
+                              self.root.name, row.get("ref"))
+                return
+            outcome: dict[str, Any] = {}
+            _index.add_entry(self.root.parent, lineage=self.root.name, ref=row["ref"], text=text,
+                             created_at=row["created_at"], expire_days=self.expire_days,
+                             summary=row["summary"], ids=row["ids"], kind=row.get("kind", "turn"),
+                             tool=row.get("tool"), archive=row.get("archive"), outcome=outcome,
+                             offload_event=bool(self.session_id), session_id=self.session_id)
+            if outcome.get("status") == "locked":
+                self._note_index_locked()
+                _logger.warning(
+                    "ctxpkg index.db is locked: %s/%s was written but not indexed, and the index is skipped "
+                    "for the next %d seconds", self.root.name, row.get("ref"), int(INDEX_LOCK_MEMORY_SECONDS))
+        except Exception:
+            _logger.debug("ctxpkg index hook failed for %s/%s", self.root.name, row.get("ref"), exc_info=True)
 
     def take_refs(self, count: int) -> list[str]:
         """*count* consecutive free refs, reserved under the same lock ``write_episode`` holds.
@@ -309,8 +395,11 @@ class EpisodeStore:
         """The turn number to continue from: the last indexed episode's ``turn_last`` + 1 (1 when empty).
 
         Survives a restart and a lineage rotation because it comes from the store, not from a per-span count.
+        A ``tool`` row (the copy of one tool result) belongs to no turn and is passed over.
         """
         for row in reversed(self.index()):
+            if row.get("kind", "turn") != "turn":
+                continue
             turn_last = row.get("turn_last")
             if isinstance(turn_last, int) and not isinstance(turn_last, bool):
                 return int(turn_last) + 1

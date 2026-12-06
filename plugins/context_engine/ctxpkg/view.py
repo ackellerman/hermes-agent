@@ -44,6 +44,7 @@ from datetime import UTC, datetime
 from typing import Any, Callable, Iterable
 
 from agent.context_compressor import _last_template_visible_role
+from agent.redact import redact_derived_text
 
 from .compaction import (
     BLOCK_HEADER_RE,
@@ -1018,8 +1019,11 @@ def run_pass(request: list[dict[str, Any]], uids: list[str | None], conversation
                 kept_summary = cut_words(scrub_ids(summary, ids), int(settings.summary_max_chars))
             recorded = state.seen.get(candidate.uid)
             episode_turn = int(recorded[0]) if recorded else max(1, int(state.view_turn))
-            store.write_episode(candidate.text, turn_first=episode_turn, turn_last=episode_turn,
-                               ids=ids, summary=kept_summary, created_at=float(now), ref=ref)
+            # The prompt prints the line as the base did; what the store keeps (the file, the ids, the index
+            # body) passes the host's redaction, as a compaction's episode under ``view: off`` does.
+            store.write_episode(redact_derived_text(candidate.text), turn_first=episode_turn,
+                               turn_last=episode_turn, ids=[redact_derived_text(str(value)) for value in ids],
+                               summary=kept_summary, created_at=float(now), ref=ref)
             state.structured_turn[ref] = int(state.view_turn)
             result.refs.append(ref)
             moved_chars += len(candidate.text)
