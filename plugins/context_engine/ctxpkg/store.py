@@ -225,11 +225,15 @@ class EpisodeStore:
 
     def write_episode(self, text: str, *, turn_first: int, turn_last: int, ids: Iterable[str] = (),
                       summary: str = "", created_at: float | None = None, ref: str | None = None,
-                      kind: str = "turn", tool: str | None = None, archive: str | None = None) -> str:
+                      kind: str = "turn", tool: str | None = None, archive: str | None = None,
+                      sha: str | None = None) -> str:
         """Write one episode (atomically) and append its index row; returns its ref.
 
         ``kind="tool"`` is the copy of one tool result (``offload.py``): its row also carries ``kind``,
-        ``tool`` and ``archive`` (the path the host's stub names), and it takes no part in turn numbering.
+        ``tool`` and ``archive`` (the path the host's stub names), ``sha`` when given (the content hash the
+        cold-prune copy compares), and it takes no part in turn numbering.
+
+        The summary passes the host's redaction here whoever the caller is (``episodes.redact_line``).
 
         Allocation, the existence check and the write are one step under the store's in-process lock, so
         two writers in one process (a compaction and a recall) cannot take the same ref. A ``ref`` handed
@@ -237,6 +241,9 @@ class EpisodeStore:
         silent overwrite lost an episode when two compactions took the same ref. Cross-process writers are
         out of scope: nothing but one gateway writes a store.
         """
+        from .episodes import redact_line
+
+        summary = redact_line(summary)
         self.ensure()
         with _WARM_LOCK:
             if ref is None:
@@ -255,6 +262,8 @@ class EpisodeStore:
             }
             if kind != "turn":
                 row.update({"kind": kind, "tool": tool, "archive": archive})
+                if sha:
+                    row["sha"] = sha
             self._append_index(row)
         # Outside the lock: the seat index has its own (SQLite) locking and a 5-second busy timeout.
         self._index_entry(row, text)

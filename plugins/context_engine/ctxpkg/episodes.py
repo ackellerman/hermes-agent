@@ -144,6 +144,20 @@ def _render_message(message: dict[str, Any]) -> str:
     return f"{role}: " + "\n".join(bits) + "\n"
 
 
+def redact_line(text: Any) -> str:
+    """A summary (or any short line derived from the transcript) through the host's strict redaction.
+
+    The summariser may quote a credential, and the mechanical line is the user's own opening words: both go
+    to ``blocks.jsonl``, ``index.jsonl``, ``index.db`` and the embedding input, so both pass
+    ``agent.redact.redact_derived_text`` first, as the stored episode text does.
+    """
+    if not isinstance(text, str) or not text:
+        return ""
+    from agent.redact import redact_derived_text
+
+    return redact_derived_text(text)
+
+
 def render_messages(messages: Iterable[dict[str, Any]]) -> str:
     """Role-tagged text of *messages*: tool calls with their full arguments, each content as it stands."""
     return "".join(_render_message(message) for message in messages)

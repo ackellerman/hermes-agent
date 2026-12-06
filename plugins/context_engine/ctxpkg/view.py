@@ -55,7 +55,7 @@ from .compaction import (
     cut_words,
     scrub_ids,
 )
-from .episodes import Episode, extract_ids, message_text, recall_ref, render
+from .episodes import Episode, extract_ids, message_text, recall_ref, redact_line, render
 from .store import RECALL_REF_RE, EpisodeStore, atomic_write_text
 
 logger = logging.getLogger(__name__)
@@ -1015,7 +1015,7 @@ def run_pass(request: list[dict[str, Any]], uids: list[str | None], conversation
             ids = candidate.ids or extract_ids(candidate.text)
             kept_summary = ""
             if action == "structure":
-                kept_summary = cut_words(scrub_ids(summary, ids), int(settings.summary_max_chars))
+                kept_summary = redact_line(cut_words(scrub_ids(summary, ids), int(settings.summary_max_chars)))
             recorded = state.seen.get(candidate.uid)
             episode_turn = int(recorded[0]) if recorded else max(1, int(state.view_turn))
             store.write_episode(candidate.text, turn_first=episode_turn, turn_last=episode_turn,

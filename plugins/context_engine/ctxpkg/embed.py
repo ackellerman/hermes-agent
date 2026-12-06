@@ -19,15 +19,17 @@ Nothing here raises to a caller except ``embed_text`` (``EmbedError``); ``embed_
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import math
+import socket
 import sqlite3
 import struct
+import threading
 import time
-import urllib.error
-import urllib.request
-from contextlib import closing
+import urllib.parse
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -83,6 +85,13 @@ def read_settings(raw: Any) -> EmbedSettings:
                          query_prefix=prefix if isinstance(prefix, str) else "")
 
 
+def redact(text: str) -> str:
+    """*text* through the host's strict redaction for text that outlives a compaction (``agent.redact``)."""
+    from agent.redact import redact_derived_text
+
+    return redact_derived_text(text) if text else text
+
+
 def entry_text(summary: str, ids: Iterable[str], text: str, max_chars: int = MAX_CHARS) -> str:
     """What is embedded for one entry: summary, ids, then the head and the tail of the text, cut by characters."""
     body = text if len(text) <= HEAD_CHARS + TAIL_CHARS else f"{text[:HEAD_CHARS]}\n{text[-TAIL_CHARS:]}"
@@ -90,36 +99,60 @@ def entry_text(summary: str, ids: Iterable[str], text: str, max_chars: int = MAX
     return "\n".join(part for part in parts if part)[:max(1, int(max_chars))]
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-_OPENER = urllib.request.build_opener(_NoRedirect)
+def _shut(connection: http.client.HTTPConnection, expired: threading.Event) -> None:
+    """The deadline of one request: mark it and shut the socket, which ends a blocked read at once."""
+    expired.set()
+    sock = connection.sock
+    if sock is not None:
+        with suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+    with suppress(Exception):
+        connection.close()
 
 
 def _request(settings: EmbedSettings, text: str, timeout: float) -> list[Any]:
-    if not settings.url.lower().startswith(("http://", "https://")):
+    """One ``POST <url>/v1/embeddings``, over in *timeout* seconds by the wall clock.
+
+    A socket timeout bounds one read, not the request: a server that sends a byte now and then would hold
+    the caller for as long as it likes. So a timer shuts the socket at the deadline, whatever the server is
+    doing (connecting, sending headers, sending the body). A redirect is an error and is never followed:
+    ``http.client`` follows none, and any status but 200 is refused.
+    """
+    parts = urllib.parse.urlsplit(settings.url.strip())
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
         raise EmbedError(f"embed.url must be http or https, got {settings.url!r}")
     payload = json.dumps({"model": settings.model, "input": [text]}).encode("utf-8")
-    request = urllib.request.Request(f"{settings.url.rstrip('/')}/v1/embeddings", data=payload, method="POST",
-                                     headers={"Content-Type": "application/json"})
+    limit = max(0.001, float(timeout))
+    factory = http.client.HTTPSConnection if parts.scheme.lower() == "https" else http.client.HTTPConnection
+    expired = threading.Event()
     try:
-        # The scheme was checked above. A redirect is not followed: the opener's handler refuses it, so a
-        # 3xx comes back as an HTTPError and the text is sent to the configured address only.
-        with _OPENER.open(request, timeout=timeout) as response:
-            raw = response.read(_MAX_RESPONSE_BYTES)
-    except urllib.error.HTTPError as exc:
-        detail = ""
-        try:
-            detail = exc.read(4000).decode("utf-8", "replace")
-        except Exception:  # the status alone is enough to report
-            logger.debug("ctxpkg embed error body unreadable", exc_info=True)
-        if "too large" in detail.lower():
-            raise _TooLarge(f"HTTP {exc.code}: {detail[:200]}") from exc
-        raise EmbedError(f"HTTP {exc.code}: {detail[:200]}") from exc
-    except (OSError, ValueError) as exc:  # URLError and socket timeouts are OSError
+        connection = factory(parts.hostname, parts.port, timeout=limit)
+    except (OSError, ValueError) as exc:
         raise EmbedError(f"{type(exc).__name__}: {exc}") from exc
+    timer = threading.Timer(limit, _shut, (connection, expired))
+    timer.daemon = True
+    timer.start()
+    try:
+        connection.request("POST", f"{parts.path.rstrip('/')}/v1/embeddings", body=payload,
+                           headers={"Content-Type": "application/json"})
+        response = connection.getresponse()
+        status = response.status
+        raw = response.read(_MAX_RESPONSE_BYTES if status == 200 else 4000)
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        if expired.is_set():
+            raise EmbedError(f"no answer within {limit:.1f} s") from exc
+        raise EmbedError(f"{type(exc).__name__}: {exc}") from exc
+    finally:
+        timer.cancel()
+        with suppress(Exception):
+            connection.close()
+    if expired.is_set():
+        raise EmbedError(f"no answer within {limit:.1f} s")
+    if status != 200:
+        detail = raw.decode("utf-8", "replace")
+        if "too large" in detail.lower():
+            raise _TooLarge(f"HTTP {status}: {detail[:200]}")
+        raise EmbedError(f"HTTP {status}: {detail[:200]}")
     try:
         data = json.loads(raw)
         vector = data["data"][0]["embedding"]
@@ -190,14 +223,19 @@ def embed_missing(base: Path | str, settings: EmbedSettings, *, limit: int = MIS
         for entry_id, lineage, ref, summary, ids_json in rows:
             path = _index.episode_file(base, lineage, ref)
             try:
-                body = path.read_text(encoding="utf-8") if path is not None else ""
-            except OSError:
+                # A file over the cap is not read: the entry is embedded from its summary and ids alone.
+                small = path is not None and path.stat().st_size <= _index.MAX_EPISODE_BYTES
+                body = path.read_text(encoding="utf-8") if small else ""
+            except (OSError, UnicodeDecodeError):
                 body = ""
             try:
                 ids = json.loads(ids_json or "[]")
             except ValueError:
                 ids = []
-            text = entry_text(summary or "", ids if isinstance(ids, list) else [], body)
+            # What is sent passes the host's redaction: a file written before step 11, or by hand, may hold
+            # a credential, and so may a summary or an id an older version stored.
+            text = redact(entry_text(redact(summary or ""), [redact(str(value)) for value in ids]
+                                     if isinstance(ids, list) else [], redact(body)))
             if not text:
                 continue
             left = deadline - time.monotonic()

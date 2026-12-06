@@ -35,6 +35,8 @@ SCHEMA_VERSION = 1
 BUSY_TIMEOUT_MS = 5000
 _FILE_MODE = 0o600
 KINDS = ("turn", "tool")
+# An episode-named file larger than this is never read into memory by the reindex or the embedding pass.
+MAX_EPISODE_BYTES = 20 * 1024 * 1024
 DAY_SECONDS = 86_400.0
 # ``ctxpkg.expire_days``: how long an entry lives from its creation when nothing extends it.
 EXPIRE_DAYS = 30
@@ -243,20 +245,27 @@ def add_entry(base: Path | str, *, lineage: str, ref: str, text: str, kind: str 
 
 
 def add_event(base: Path | str, action: str, *, session_id: str | None = None, reason: str | None = None,
-              detail: dict[str, Any] | None = None, entry_id: int | None = None, now: float | None = None) -> bool:
+              detail: dict[str, Any] | None = None, entry_id: int | None = None, now: float | None = None,
+              busy_timeout_ms: int | None = None, outcome: dict[str, Any] | None = None) -> bool:
     """Append one ``events`` row that belongs to no life change (``native_fallback``); True when written.
 
     Never raises: an index error is logged at DEBUG. *detail* is stored as JSON and must hold no entry text.
+    *busy_timeout_ms* replaces the write's 5-second wait for a locked database; a dict passed as *outcome*
+    gets ``status``: ``ok``, ``locked`` or ``error``.
     """
     try:
-        with closing(connect(base)) as connection:
+        with closing(connect(base, busy_timeout_ms)) as connection:
             connection.execute(
                 "INSERT INTO events (at, entry_id, session_id, action, reason, detail) VALUES (?,?,?,?,?,?)",
                 (time.time() if now is None else float(now), entry_id, session_id, action, reason,
                  json.dumps(detail or {}, sort_keys=True)))
+        if outcome is not None:
+            outcome["status"] = "ok"
         return True
-    except Exception:
+    except Exception as exc:
         logger.debug("ctxpkg event %s not written", action, exc_info=True)
+        if outcome is not None:
+            outcome["status"] = "locked" if is_locked_error(exc) else "error"
         return False
 
 

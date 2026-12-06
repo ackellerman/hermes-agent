@@ -34,6 +34,8 @@ from .offload import COLD_PRUNE_MIN_RESULT_CHARS, copy_pruned_originals
 from .store import INDEX_LOCK_MEMORY_SECONDS, RECALL_REF_RE, EpisodeStore
 
 logger = logging.getLogger(__name__)
+# How long the net's ``native_fallback`` event waits for a locked index.
+NET_EVENT_WAIT_MS = 250
 
 # The engine's own trigger on a warm cache, in tokens: the warm figure is ``min(host trigger, WARM_CAP)``.
 WARM_CAP = 200_000
@@ -408,10 +410,18 @@ class CtxpkgEngine(CtxpkgCompactionMixin, ContextCompressor):
         try:
             from . import index as _index
 
-            _index.add_event(self.store.root.parent, "native_fallback", session_id=self._session_id,
-                             reason=reason, now=self.store_clock(),
-                             detail={"lineage": self.store.root.name,
-                                     "tokens": self._pressure_tokens(current_tokens)})
+            # The net is the slow path already: it does not also wait for a locked index. A lock seen in the
+            # last 60 seconds skips the event; otherwise the write waits 250 ms and remembers a lock it meets.
+            store = self.store
+            if not store._index_locked:
+                outcome: dict[str, Any] = {}
+                _index.add_event(store.root.parent, "native_fallback", session_id=self._session_id,
+                                 reason=reason, now=self.store_clock(), busy_timeout_ms=NET_EVENT_WAIT_MS,
+                                 outcome=outcome,
+                                 detail={"lineage": store.root.name,
+                                         "tokens": self._pressure_tokens(current_tokens)})
+                if outcome.get("status") == "locked":
+                    store._note_index_locked()
         except Exception:
             logger.debug("ctxpkg native_fallback event not written", exc_info=True)
         return ContextCompressor.compress(self, messages, current_tokens, focus_topic, force, memory_context,

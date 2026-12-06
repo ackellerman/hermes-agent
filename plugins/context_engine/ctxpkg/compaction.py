@@ -41,6 +41,7 @@ from .episodes import (
     extract_ids,
     message_text,
     recall_ref,
+    redact_line,
     render,
     render_messages,
     segment,
@@ -463,6 +464,8 @@ class CtxpkgCompactionMixin:
         # write_episode, which refuses a ref that already names a file.
         refs = store.take_refs(len(episodes))
         summaries, summary_failed = self._episode_summaries(refs, episodes, rendered, ids, settings)
+        # Flash-written or mechanical, a summary is redacted before the block line and the store see it.
+        summaries = [redact_line(summary) for summary in summaries]
         first_ref, last_ref = refs[0], refs[-1]
         lines = [
             block_line(ref, episode.turn_first, episode.turn_last, len(text), summary, episode_ids)

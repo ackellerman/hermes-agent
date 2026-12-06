@@ -102,19 +102,28 @@ from plugins.context_engine.ctxpkg import store as store_module
 from plugins.context_engine.ctxpkg import sweep
 from plugins.context_engine.ctxpkg.store import EpisodeStore
 store_module.get_hermes_home = lambda: home
+# Both processes start the race together (a barrier after the imports) and each runs until the OTHER is done,
+# so a starved machine slows the race down but cannot make it not happen. The cap is a safety net only.
+Path(home).mkdir(parents=True, exist_ok=True)
+(Path(home) / f"ready-{role}").write_text("1")
+peer = "sweeper" if role == "writer" else "writer"
+cap = time.monotonic() + 100
+while not (Path(home) / f"ready-{peer}").exists() and time.monotonic() < cap:
+    time.sleep(0.01)
 end = time.monotonic() + seconds
 done, errors, number = 0, [], 0
 if role == "writer":
     store = EpisodeStore.for_session(lineage, None)
-    while time.monotonic() < end:
+    while (time.monotonic() < end or done < 12) and time.monotonic() < cap:
         try:
             # created 40 days ago: expired the moment it is written, so the sweeper takes it at once
             store.write_episode("racing body", turn_first=1, turn_last=1, created_at=time.time() - 40 * 86400)
             done += 1
         except Exception as exc:
             errors.append(type(exc).__name__ + ": " + str(exc)[:120])
+    (Path(home) / "writer-done").write_text("1")
 else:
-    while time.monotonic() < end:
+    while (time.monotonic() < end or not (Path(home) / "writer-done").exists()) and time.monotonic() < cap:
         number += 1
         result = sweep.sweep(home / "ctxpkg", now=time.time() + number * 90000.0)
         done += int(result.get("removed") or 0)

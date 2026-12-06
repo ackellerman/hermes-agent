@@ -10,14 +10,17 @@ What a run does, per lineage directory under ``<HERMES_HOME>/ctxpkg``:
 * kind ``tool`` for a ref in that lineage's ``view.json`` ``stub_calls`` or a row that says so, else ``turn``;
 * an empty summary becomes the mechanical line (the turn's opening text and its tool names);
 * a new entry expires ``ctxpkg.expire_days`` (30) after THIS run, whatever its age; its creation time stays;
-* a ref with a logged recall (``recalls.jsonl``) starts with ``recalls`` = 1.
+* a ref with a logged recall (``recalls.jsonl``) starts with ``recalls`` = 1;
+* what is indexed and embedded is the file's text through the host's redaction (summary, ids, full-text body,
+  embedding input); the file itself is left as it is.
 
 What it never does: delete or rewrite a file; touch the life of a row that exists (``created_at``,
 ``expires_at``, ``flagged``, ``recalls``, ``last_recall_at``, ``skill``), its text columns or its vector. The
 one change to an existing row is an empty summary filled in. So a second run changes nothing.
 
 An ``index.jsonl`` row whose file is gone is skipped and counted. A file that cannot be indexed (refused
-path, unreadable, not UTF-8) is counted and named. With ``--apply`` and an embedding model configured the
+path, unreadable, not UTF-8, over ``index.MAX_EPISODE_BYTES`` = 20 MB, which is never read) is counted and
+named. A lineage directory that is a symlink is refused before anything in it is listed or opened. With ``--apply`` and an embedding model configured the
 run ends with ``embed.embed_missing`` over every row; with none, vectors stay empty.
 """
 
@@ -32,7 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from . import index as _index
-from .episodes import extract_ids
+from .episodes import extract_ids, redact_line
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +118,11 @@ def _number(value: Any) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
+def _clean_ids(ids: list[str]) -> list[str]:
+    """The ids of an old row, without any the host's redaction would change (an id is kept whole or dropped)."""
+    return [value for value in ids if redact_line(value) == value]
+
+
 def plan(base: Path | str) -> dict[str, Any]:
     """Read the store and say what a run would do; writes nothing and creates nothing."""
     root = Path(base)
@@ -133,6 +141,10 @@ def plan(base: Path | str) -> dict[str, Any]:
     for directory in directories:
         lineage = directory.name
         report["directories"] += 1
+        if directory.is_symlink():
+            # Refused before anything in it is listed or opened: it may point outside the store.
+            report["failed"].append((lineage, "refused path"))
+            continue
         try:
             names = sorted(item.name for item in directory.iterdir())
         except OSError as exc:
@@ -149,8 +161,19 @@ def plan(base: Path | str) -> dict[str, Any]:
         for ref in files:
             name = f"{lineage}/{ref}"
             path = _index.episode_file(root, lineage, ref)
-            if directory.is_symlink() or path is None:
+            if path is None:
                 report["failed"].append((name, "refused path"))
+                continue
+            try:
+                size = path.stat().st_size
+            except OSError as exc:
+                report["failed"].append((name, type(exc).__name__))
+                continue
+            if size > _index.MAX_EPISODE_BYTES:
+                # Never read into memory: counted, named and logged.
+                logger.warning("ctxpkg reindex: %s is %d bytes, over the %d-byte cap; not indexed", name, size,
+                               _index.MAX_EPISODE_BYTES)
+                report["failed"].append((name, f"too large ({size:,} bytes)"))
                 continue
             row = rows.get(ref)
             existing = known.get((lineage, ref))
@@ -175,7 +198,10 @@ def plan(base: Path | str) -> dict[str, Any]:
 
 
 def _read(item: dict[str, Any]) -> str:
-    return item["path"].read_text(encoding="utf-8")
+    """The episode's text as it is INDEXED: the file through the host's redaction. The file is not rewritten,
+    so a migrated episode that holds a credential keeps it on disk and ``recall`` returns the file; the
+    full-text index, the ids, the summary and the embedding input are made from the redacted text."""
+    return redact_line(item["path"].read_text(encoding="utf-8"))
 
 
 def reindex(base: Path | str, *, apply: bool = False, now: float | None = None,
@@ -209,8 +235,8 @@ def reindex(base: Path | str, *, apply: bool = False, now: float | None = None,
             entry_id = _index.add_entry(
                 root, lineage=item["lineage"], ref=item["ref"], text=text, kind=item["kind"],
                 created_at=created_at, expires_at=moment + days * _index.DAY_SECONDS,
-                summary=mechanical_line(text, item["ref"]) if blank else item["summary"],
-                ids=item["ids"] if item["ids"] is not None else extract_ids(text), tool=item["tool"],
+                summary=mechanical_line(text, item["ref"]) if blank else redact_line(item["summary"]),
+                ids=_clean_ids(item["ids"]) if item["ids"] is not None else extract_ids(text), tool=item["tool"],
                 archive=item["archive"], outcome=outcome)
             if entry_id is None:
                 locked = locked or outcome.get("status") == "locked"

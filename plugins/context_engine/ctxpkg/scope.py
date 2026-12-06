@@ -15,8 +15,8 @@ Interactive = all of:
 Two kinds of agent carry an interactive platform and are machine-paced all the same. The engine tells them
 apart by what it is given, with no change to the host:
 
-* a ``/bg`` agent (gateway, CLI and TUI) runs under its task id as session id, ``bg_<HHMMSS>_<6 hex>``:
-  ``background_session`` matches that shape;
+* a ``/bg`` agent runs under its task id as session id: ``bg_<HHMMSS>_<6 hex>`` from the gateway and the
+  CLI, ``bg_<6 hex>`` from the TUI and Desktop. ``background_session`` matches both shapes;
 * a fork built by ``build_cache_parity_fork`` (background review, ``/refine``, ``/btw``, a plugin's side
   fork) starts on its parent's platform and session id and is then bound to no session,
   ``bind_session_state(session_db=None, session_id="")``: the engine reads that bind (``__init__.py``).
@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import re
 
-_BACKGROUND_SESSION_RE = re.compile(r"bg_[0-9]{6}_[0-9a-f]{6}")
+_BACKGROUND_SESSION_RE = re.compile(r"bg_(?:[0-9]{6}_)?[0-9a-f]{6}")
 
 
 def background_session(session_id: object) -> bool:

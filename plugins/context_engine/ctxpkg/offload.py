@@ -13,6 +13,7 @@ ages out on the host's own clock.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from typing import Any
@@ -74,13 +75,32 @@ def stub_archive(stub: Any) -> str | None:
     return found.group(1) if found else None
 
 
+def content_hash(text: str) -> str:
+    """The hash a copy is known by inside its lineage (of the text as stored, after redaction)."""
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+
+
+def _known_copies(store: Any) -> tuple[set[str], set[str]]:
+    """The content hashes and the archive paths of the ``tool`` rows this lineage holds."""
+    shas: set[str] = set()
+    archives: set[str] = set()
+    for row in store.index():
+        if row.get("kind") == "tool":
+            if isinstance(row.get("sha"), str):
+                shas.add(row["sha"])
+            if isinstance(row.get("archive"), str):
+                archives.add(row["archive"])
+    return shas, archives
+
+
 def copy_pruned_originals(store: Any, messages: list[dict[str, Any]], pruned: list[dict[str, Any]]) -> int:
     """Write one ``tool`` entry per tool row of *messages* the prune shortened; returns how many.
 
     A row counts when its content changed, its original is text that is not already a stub, and its new
     content carries the host's archive pointer. Left out: a duplicate back-reference (the newest copy of
     that output is still in the prompt, or is copied by its own row), an image-stripped row (its content
-    is a list of parts, not text) and a row the host put back whole.
+    is a list of parts, not text), a row the host put back whole, and a result this lineage already holds: the
+    same content hash, or the same archive path (a ``read_file`` of an archive the store has a copy of).
     Never raises: a row that cannot be written is logged at DEBUG and the others are still tried.
     """
     from agent.redact import redact_derived_text
@@ -92,6 +112,9 @@ def copy_pruned_originals(store: Any, messages: list[dict[str, Any]], pruned: li
         return 0
     calls = _calls_by_row(messages)
     written = 0
+    # What this lineage already holds: a second prune of the same input, or a read-back of an archive the
+    # store has a copy of, adds no second entry.
+    shas, archives = _known_copies(store)
     for index, (original, replacement) in enumerate(zip(messages, pruned)):
         try:
             if (not isinstance(original, dict) or original.get("role") != "tool"
@@ -105,9 +128,14 @@ def copy_pruned_originals(store: Any, messages: list[dict[str, Any]], pruned: li
                 continue
             tool, arguments = calls[index]
             text = redact_derived_text(body)
+            sha = content_hash(text)
+            if sha in shas or archive in archives:
+                continue
             store.write_episode(text, turn_first=0, turn_last=0, ids=extract_ids(text),
                                 summary=summary_line(tool, redact_derived_text(arguments), text),
-                                kind="tool", tool=tool, archive=archive)
+                                kind="tool", tool=tool, archive=archive, sha=sha)
+            shas.add(sha)
+            archives.add(archive)
             written += 1
         except Exception:
             logger.debug("ctxpkg tool copy failed for row %d; the prune is unaffected", index, exc_info=True)
