@@ -50,6 +50,13 @@ def _probe_root(tmp_path):
     shutil.copy2(real / "run_tests_pooled.py", scripts)
     # The runner shares the platforms() spec resolver with the CI lane selector.
     shutil.copy2(real / "ci" / "list_os_marked_tests.py", scripts / "ci")
+    # The runner imports the fork's single env definition (tests/_fixtures/env_policy.py); the
+    # probe tree carries it, so the runner never depends on an inherited PYTHONPATH.
+    fixtures = root / "tests" / "_fixtures"
+    fixtures.mkdir(parents=True, exist_ok=True)
+    (root / "tests" / "__init__.py").write_text("", encoding="utf-8")
+    (fixtures / "__init__.py").write_text("", encoding="utf-8")
+    shutil.copy2(real.parent / "tests" / "_fixtures" / "env_policy.py", fixtures)
     return root
 
 
