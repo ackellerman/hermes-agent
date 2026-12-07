@@ -41,8 +41,7 @@ B1 = "B1"
 def _restart_store(tmp_path):
     """A "restart": a NEW SessionStore loaded from the same ``sessions_dir``."""
     store = SessionStore(sessions_dir=tmp_path, config=GatewayConfig())
-    with store._lock:
-        store._ensure_loaded_locked()
+    store._ensure_loaded()
     return store
 
 
@@ -436,7 +435,7 @@ async def test_restart_wakes_exactly_the_marked_sessions_with_their_note(tmp_pat
             fleet_pause_resume=True,
         )
         assert message == expected
-        assert "ask what they would like to do next" not in message
+        assert "CONTINUE the interrupted task" not in message
         assert "ask the user" not in message
     assert after.session_store._entries[idle.session_key].resume_pending is False
 
@@ -1255,7 +1254,7 @@ def test_fleet_pause_note_text():
         "(registry batch B1); the gateway is now back online. "
         "Resume what you held. " + cut + " Your reply at the pause: held: x]"
     )
-    assert "ask what they would like to do next" in build_resume_recovery_note(
+    assert "CONTINUE the interrupted task" in build_resume_recovery_note(
         "restart_timeout", ""
     )
 

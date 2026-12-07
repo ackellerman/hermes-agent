@@ -314,6 +314,15 @@ class SessionLifecycleMixin:
             return True
         return self._update_all_entries_locked(_discard)
 
+    def _update_fleet_pause_entry(self, session_key: str, mutate) -> bool:
+        """``_update_entry_metadata`` for the resume/fleet-pause fields: they are metadata (the
+        key -> session_id mapping never changes), so the row save runs after ``_lock`` is
+        released, as no storage I/O may run under it (``persistence/core/io_guard.py``). The
+        index is loaded first through ``_ensure_loaded``: a never-read store would otherwise
+        read state.db inside the mutation's critical section."""
+        self._ensure_loaded()
+        return self._update_entry_metadata(session_key, mutate)
+
     def _clear_resume_fields_locked(self, entry: SessionEntry) -> None:
         """Reset every resume/fleet-pause field of *entry*; the caller holds ``_lock``.
 
@@ -353,12 +362,13 @@ class SessionLifecycleMixin:
         cap removes it; ``fleet_pause_marked_at`` is the cap's clock and is never re-stamped.
         """
         now = _now()
-        with self._lock:
-            entry = self._entry_locked(session_key)
-            if entry is None:
-                return "unknown"
+        status = "unknown"
+
+        def _apply(entry: SessionEntry):
+            nonlocal status
             if entry.suspended:
-                return "suspended"
+                status = "suspended"
+                return False
             entry.resume_pending = True
             entry.resume_reason = FLEET_PAUSE_REASON
             entry.resume_note = note
@@ -367,8 +377,9 @@ class SessionLifecycleMixin:
             entry.fleet_pause_marked_at = now
             entry.fleet_pause_interrupted = False
             entry.fleet_pause_resumed_at = None
-            self._save()
-        return "marked"
+            status = "marked"
+        self._update_fleet_pause_entry(session_key, _apply)
+        return status
 
     def clear_resume_pending(self, session_key: str, *, fleet_pause: bool = False) -> bool:
         """Clear the resume-pending flag after a successful resumed turn; True if cleared.
@@ -379,19 +390,21 @@ class SessionLifecycleMixin:
         public way to clear a ``fleet_pause`` mark, so no caller drops the seat's registration
         by finishing an unrelated turn.
         """
-        with self._lock:
-            entry = self._entry_locked(session_key)
-            if entry is None or not entry.resume_pending:
+        cleared = False
+
+        def _apply(entry: SessionEntry):
+            nonlocal cleared
+            if not entry.resume_pending:
                 return False
             if entry.resume_reason == FLEET_PAUSE_REASON and not fleet_pause:
+                # The mark is kept, but the flag must still reach disk: persist (True) while
+                # reporting "not cleared" to the caller.
                 entry.fleet_pause_interrupted = False
-                # ``_update_entry`` skips ``_save()`` when its mutator returns False, so this
-                # branch persists here: the flag above must reach disk.
-                self._save()
-                return False
+                return True
             self._clear_resume_fields_locked(entry)
-            self._save()
-        return True
+            cleared = True
+        self._update_fleet_pause_entry(session_key, _apply)
+        return cleared
 
     def complete_fleet_pause_resume(self, session_key: str, turn_started_at: float) -> bool:
         """Clear a fleet-pause mark when the turn that resumed it finished.
@@ -400,27 +413,23 @@ class SessionLifecycleMixin:
         seat re-registered during its own resume turn) describes newer work than that turn, so
         it is kept and the call returns False. True when the mark was removed.
         """
-        with self._lock:
-            entry = self._entry_locked(session_key)
-            if entry is None or not entry.resume_pending or entry.resume_reason != FLEET_PAUSE_REASON:
+        def _apply(entry: SessionEntry):
+            if not entry.resume_pending or entry.resume_reason != FLEET_PAUSE_REASON:
                 return False
             marked_at = entry.fleet_pause_marked_at
             if marked_at is not None and marked_at.timestamp() > turn_started_at:
                 return False
             self._clear_resume_fields_locked(entry)
             entry.fleet_pause_resumed_at = _now()
-            self._save()
-        return True
+        return self._update_fleet_pause_entry(session_key, _apply)
 
     def clear_fleet_pause(self, session_key: str) -> bool:
         """Remove a ``fleet_pause`` mark (the verb's ``clear``); True only if one was removed."""
-        with self._lock:
-            entry = self._entry_locked(session_key)
-            if entry is None or not entry.resume_pending or entry.resume_reason != FLEET_PAUSE_REASON:
+        def _apply(entry: SessionEntry):
+            if not entry.resume_pending or entry.resume_reason != FLEET_PAUSE_REASON:
                 return False
             self._clear_resume_fields_locked(entry)
-            self._save()
-        return True
+        return self._update_fleet_pause_entry(session_key, _apply)
 
     def restamp_fleet_pause_marks(self, max_age_secs) -> tuple[int, int]:
         """Re-stamp every ``fleet_pause`` mark younger than *max_age_secs*, expire the rest.
@@ -433,20 +442,21 @@ class SessionLifecycleMixin:
         now = _now()
         restamped = 0
         expired = 0
-        with self._lock:
-            self._ensure_loaded_locked()
-            for entry in self._entries.values():
-                if not entry.resume_pending or entry.resume_reason != FLEET_PAUSE_REASON:
-                    continue
-                marked_at = entry.fleet_pause_marked_at
-                if marked_at is not None and now.timestamp() - marked_at.timestamp() <= max_age_secs:
-                    entry.last_resume_marked_at = now
-                    restamped += 1
-                else:
-                    self._clear_resume_fields_locked(entry)
-                    expired += 1
-            if restamped or expired:
-                self._save()
+        def _apply(entry: SessionEntry) -> bool:
+            nonlocal restamped, expired
+            if not entry.resume_pending or entry.resume_reason != FLEET_PAUSE_REASON:
+                return False
+            marked_at = entry.fleet_pause_marked_at
+            if marked_at is not None and now.timestamp() - marked_at.timestamp() <= max_age_secs:
+                entry.last_resume_marked_at = now
+                restamped += 1
+            else:
+                self._clear_resume_fields_locked(entry)
+                expired += 1
+            return True
+        # The whole-index path the turn-marker recovery uses: one save, and a held route (its
+        # platform not registered yet) gets the same verdict on disk.
+        self._update_all_entries_locked(_apply)
         return restamped, expired
 
     def fleet_pause_entries(self, resumed_within_secs) -> list[dict]:
@@ -458,8 +468,8 @@ class SessionLifecycleMixin:
         """
         now_ts = _now().timestamp()
         rows: list[dict] = []
+        self._ensure_loaded()  # the load reads state.db: never inside the critical section below
         with self._lock:
-            self._ensure_loaded_locked()
             for session_key, entry in sorted(self._entries.items()):
                 if entry.resume_pending and entry.resume_reason == FLEET_PAUSE_REASON:
                     rows.append({"session_key": session_key, "marked": True, "resumed_at": None})
