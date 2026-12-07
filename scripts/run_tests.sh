@@ -270,11 +270,17 @@ fi
 # could no longer recognise it as an exported value. TEMP/TMP are Windows-only now, decided
 # in the module rather than by whatever the calling shell happens to export.
 #
-# PYTHONPATH/PYTEST_PLUGINS carry the developer's live-gateway guard; they are in the
-# allowlist, so exporting them here is enough.
+# PYTHONPATH/PYTEST_PLUGINS carry ONLY the developer's live-gateway guard; they are in the
+# allowlist, so exporting them here is enough. The inherited values are dropped first, as
+# upstream's `env -i` did: run-in-hermes-env / an activated shell exports
+# PYTHONPATH=<checkout>:<the REAL generation's site-packages under ~/.hermes/installs>, and
+# forwarding that put the operator's dependency generation on every test's sys.path (the
+# suite runs on the isolated test environment, pm.testenv) — e.g.
+# tests/pm/test_activate_dependencies_version_guard.py then read the real pyvenv.cfg.
+unset PYTHONPATH PYTEST_PLUGINS
 if [ -f "$HOME/.hermes/pytest_live_guard.py" ]; then
-  export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$HOME/.hermes"
-  export PYTEST_PLUGINS="${PYTEST_PLUGINS:+$PYTEST_PLUGINS,}pytest_live_guard"
+  export PYTHONPATH="$HOME/.hermes"
+  export PYTEST_PLUGINS="pytest_live_guard"
 fi
 
 ENV_POLICY="$REPO_ROOT/tests/_fixtures/env_policy.py"
