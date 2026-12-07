@@ -10,6 +10,7 @@ F2  a locked ``index.db`` costs a compaction one busy timeout in total, and a sw
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -139,8 +140,11 @@ def test_a_writer_racing_the_sweep_in_the_same_lineage_gets_no_error(tmp_path):
     repo = Path(store_module.__file__).resolve().parents[3]
     first = EpisodeStore(home / "ctxpkg" / IDLE)
     first.write_episode("seed", turn_first=1, turn_last=1, created_at=time.time() - 40 * DAY)
+    # The worker script lives in tmp_path, so its sys.path[0] is not the checkout: name the checkout
+    # explicitly rather than relying on a PYTHONPATH the runner happened to forward.
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in (str(repo), os.environ.get("PYTHONPATH", "")) if p)}
     processes = [subprocess.Popen([sys.executable, "-B", str(worker), role, str(home), IDLE, "4"], cwd=str(repo),
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
                  for role in ("writer", "sweeper")]
     outputs = [process.communicate(timeout=120) for process in processes]
 
