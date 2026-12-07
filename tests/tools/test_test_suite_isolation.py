@@ -60,8 +60,11 @@ _KNOWN_UNFIXED: frozenset[tuple[str, str]] = frozenset({
     # upstream test files that arrived with the 2026-11-08 sync
     ("tests/agent/test_fork_memory_under_checkpoint_gate.py", "plugins.memory.load_memory_provider"),
     ("tests/agent/test_memory_provider_caller_profile.py", "plugins.memory.load_memory_provider"),
-    ("tests/tools/test_browser_cloud_provider_cache.py", "plugins.browser.browser_use.provider.BrowserUseBrowserProvider"),
-    ("tests/tools/test_browser_cloud_provider_cache.py", "plugins.browser.browserbase.provider.BrowserbaseBrowserProvider"),
+    # upstream moved this file to tests/browser/ and added the Gemini tier test; both are upstream-owned
+    ("tests/browser/test_browser_cloud_provider_cache.py", "plugins.browser.browser_use.provider.BrowserUseBrowserProvider"),
+    ("tests/browser/test_browser_cloud_provider_cache.py", "plugins.browser.browserbase.provider.BrowserbaseBrowserProvider"),
+    ("tests/plugins/model_providers/google/test_gemini_free_tier_setup_block.py",
+     "plugins.model_providers.google.native_adapter.probe_gemini_tier"),
 })
 
 
