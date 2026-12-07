@@ -13,6 +13,7 @@ module level (cycle).
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from dataclasses import dataclass
@@ -41,13 +42,40 @@ class PreFinalToolCall:
     error_message: Optional[str]
 
 
+def _dispatched_tool_name(tc: Any) -> str:
+    """The tool a call runs, as its hooks see it: a single-entry ``tool_call`` bridge call (a model-
+    written one, or a deferred tool called by its real name and routed through the bridge) names
+    the underlying tool, the name the executor unwraps to. Batches and malformed envelopes keep the
+    bridge name. Only the name is read; arguments are never retained."""
+    function = getattr(tc, "function", None)
+    name = str(getattr(function, "name", "") or "")
+    try:
+        from tools.connectors import is_connector_name
+        from tools.deferral import TOOL_CALL_NAME, normalize_tool_call_entries
+
+        if name != TOOL_CALL_NAME:
+            return name
+        args = getattr(function, "arguments", None) or "{}"
+        if isinstance(args, str):
+            args = json.loads(args.strip() or "{}", strict=False)
+        if not isinstance(args, dict):
+            return name
+        entries, err = normalize_tool_call_entries(args)
+        if err or len(entries) != 1:
+            return name
+        underlying = str(entries[0].get("name") or "")
+        return underlying if underlying and not is_connector_name(underlying) else name
+    except Exception:
+        return name
+
+
 def note_dispatched_tool_calls(agent: Any, tool_calls: Any) -> None:
     """Record the turn's own call list, the witness ``pre_final_stop`` checks events against."""
     from agent.message_sanitization import coalesce_tool_call_id
 
     turn_id = str(getattr(agent, "_current_turn_id", "") or "")
     agent._pre_final_dispatched_calls = tuple(getattr(agent, "_pre_final_dispatched_calls", ())) + tuple(
-        (coalesce_tool_call_id(tc), str(getattr(getattr(tc, "function", None), "name", "") or ""), turn_id)
+        (coalesce_tool_call_id(tc), _dispatched_tool_name(tc), turn_id)
         for tc in tool_calls or ()
     )
 

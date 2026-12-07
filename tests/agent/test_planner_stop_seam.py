@@ -59,9 +59,10 @@ _READ_FILE_DEF = {
 
 
 def _make_agent(session_id, max_iterations, tool_defs=(_TODO_DEF,)):
+    # agent_init reads the tool surface from tools.schemas (model_tools only re-exports it).
     with (
-        patch("model_tools.get_tool_definitions", return_value=list(tool_defs)),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=list(tool_defs)),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
     ):
         instance = AIAgent(
@@ -221,6 +222,28 @@ def test_missed_post_tool_event_is_reported_incomplete(make_agent, plugins):
     assert payload["complete"] is False
     [call] = payload["calls"]
     assert (call.call_id, call.tool_name, call.status) == ("call-1", "todo_list", None)
+
+
+@pytest.mark.parametrize("name,arguments,expected", [
+    ("tool_call", {"calls": [{"name": "todo_list", "arguments": {"todos": [{"content": SECRET_ARG}]}}]}, "todo_list"),
+    ("tool_call", {"name": "todo_list", "arguments": {}}, "todo_list"),  # legacy single shape
+    ("tool_call", json.dumps({"calls": [{"name": "todo_list", "arguments": {}}]}), "todo_list"),
+    ("tool_call", {"calls": [{"name": "a", "arguments": {}}, {"name": "b", "arguments": {}}]}, "tool_call"),
+    ("tool_call", "{not json", "tool_call"),
+    ("tool_call", {}, "tool_call"),
+    ("read_file", {"path": "x"}, "read_file"),
+], ids=["bridge", "legacy-single", "json-string", "batch", "malformed", "empty", "direct"])
+def test_a_bridged_deferred_call_is_recorded_under_the_tool_it_runs(name, arguments, expected):
+    from agent.turn_stop_gates import note_dispatched_tool_calls
+
+    args = arguments if isinstance(arguments, str) else json.dumps(arguments)
+    tc = SimpleNamespace(id="c1", type="function", function=SimpleNamespace(name=name, arguments=args))
+    agent = SimpleNamespace(_current_turn_id="T", _pre_final_dispatched_calls=())
+
+    note_dispatched_tool_calls(agent, [tc])
+
+    assert agent._pre_final_dispatched_calls == (("c1", expected, "T"),)
+    assert SECRET_ARG not in repr(agent._pre_final_dispatched_calls)
 
 
 @pytest.mark.parametrize("outcome", ["none", "raise", "bare-string", "no-message", "unknown-action"])
