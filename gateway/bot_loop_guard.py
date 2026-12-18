@@ -45,6 +45,7 @@ from typing import Any, Callable, Deque, Dict, Hashable, List, Optional, Tuple
 
 from gateway.bot_loop_hold_text import format_hold_notice
 from hermes_time import deadline_clock
+from utils.booleans import parse_bool
 
 __all__ = [
     "BotLoopGuard", "BotLoopGuardSettings", "HeldEntry", "NoticeJob", "configured_bot_user", "format_hold_notice",
@@ -53,10 +54,8 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-_TRUTHY = frozenset({"true", "1", "yes", "on"})
 # Turn failures no retry fixes until someone fixes the account (agent.error_classifier.FailoverReason).
 _HOLDING_FAILURE_REASONS = frozenset({"billing", "billing_unverified", "auth", "auth_permanent"})
-_FALSY = frozenset({"false", "0", "no", "off"})
 
 # The hold's own constants (not config keys, spec S4/S10/S2).
 _EPS = 1e-6                  # clock comparisons: advancing a float clock in steps never lands exactly on a boundary
@@ -87,17 +86,6 @@ class BotLoopGuardSettings:
     def is_human_relay(self, sender) -> bool:
         """Whether ``sender`` is a listed relay of human messages (``human_relays``)."""
         return sender is not None and str(sender).strip() in self.human_relays
-
-
-def _as_bool(raw, default: bool) -> bool:
-    if isinstance(raw, bool):
-        return raw
-    text = str(raw).strip().lower() if raw is not None else ""
-    if text in _TRUTHY:
-        return True
-    if text in _FALSY:
-        return False
-    return default
 
 
 def _as_positive(raw, default: float) -> float:
@@ -192,12 +180,14 @@ def settings_from_config(cfg) -> BotLoopGuardSettings:
         else:
             hold_max = value
     return BotLoopGuardSettings(
-        enabled=_as_bool(block.get("enabled"), defaults.enabled),
+        enabled=parse_bool(str(block.get("enabled")), defaults.enabled),
         max_events=_as_positive_int(block.get("max_events"), defaults.max_events),
         window_seconds=_as_positive(block.get("window_seconds"), defaults.window_seconds),
         cooldown_seconds=_as_positive(block.get("cooldown_seconds"), defaults.cooldown_seconds),
         max_hops=_as_positive_int(block.get("max_hops"), defaults.max_hops),
-        bot_replies_expect_reply=_as_bool(block.get("bot_replies_expect_reply"), defaults.bot_replies_expect_reply),
+        bot_replies_expect_reply=parse_bool(
+            str(block.get("bot_replies_expect_reply")), defaults.bot_replies_expect_reply
+        ),
         human_relays=_as_id_set(block.get("human_relays")),
         hold_after_messages=_hold_number(block, "hold_after_messages", defaults.hold_after_messages, 1, 1000,
                                          integer=True),

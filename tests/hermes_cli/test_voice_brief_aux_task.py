@@ -9,7 +9,7 @@ Covers the config-surface slice of the voice-brief auxiliary-task plan:
     ``openrouter · google/gemini-3.6-flash``
   - ``_reset_aux_to_auto`` clears only the routing fields and leaves ``timeout`` and
     ``task_chain_only`` untouched
-  - ``website/docs/user-guide/configuration.md`` documents the slot and the Discord switch
+  - ``apps/docs/content/en/user-guide/configuration.mdx`` documents the slot and the Discord switch
 
 Pure-function and content tests; the interactive menu loops are not covered here.
 """
@@ -22,8 +22,8 @@ from hermes_cli.config import load_config, save_config
 from hermes_cli.main_provider_setup import _AUX_TASKS, _format_aux_current, _reset_aux_to_auto, _save_aux_choice
 
 _CONFIGURATION_DOC = (
-    Path(__file__).resolve().parents[2] / "website" / "docs" / "user-guide" / "configuration.md"
-)
+    Path(__file__).resolve().parents[2] / "apps" / "docs" / "content" / "en" / "user-guide" / "configuration.mdx"
+)  # upstream moved the docs site from website/docs to apps/docs/content/en
 
 
 def _auxiliary_blocks() -> dict:
@@ -161,7 +161,7 @@ def test_configuration_docs_document_the_voice_brief_surface():
         "voice_brief 15s",
         "discord.voice_brief.enabled",
     ):
-        assert literal in text, f"configuration.md does not document {literal!r}"
+        assert literal in text, f"configuration.mdx does not document {literal!r}"
 
     # What task_chain_only: true means, in the pinned case and on auto.
     assert "never falls back to the main agent's model" in text

@@ -263,14 +263,13 @@ def test_a_scalar_stt_section_never_raises_on_the_lease_path(scalar_via, monkeyp
 
     # The REAL loader runs (the coercion lives in it), reading a config with a scalar ``stt``.
     monkeypatch.setattr("hermes_cli.config.load_config", lambda *a, **k: {"stt": "enabled"})
-    # Coerced to an empty section: no local backend, no usable cloud provider → provider "none",
-    # deterministically, instead of depending on whatever keys this machine happens to export.
+    # Coerced to an empty section: no local backend, no Nous managed route, no on-demand Local
+    # Whisper install → provider "none", deterministically, instead of depending on this machine.
+    # (Upstream's unset-provider resolution no longer falls back to cloud keys: it is Nous managed
+    # STT, else local Whisper, else — on the action path — an installable faster-whisper.)
     monkeypatch.setattr(transcription_tools, "_detect_local_backend", lambda: None)
-    monkeypatch.setattr(
-        transcription_tools, "_CLOUD_PROVIDER_SPECS",
-        {name: (probe, lambda: False, warning, message)
-         for name, (probe, _available, warning, message)
-         in transcription_tools._CLOUD_PROVIDER_SPECS.items()})
+    monkeypatch.setattr(transcription_tools, "_nous_stt_ready", lambda: False)
+    monkeypatch.setattr(transcription_tools, "_local_stt_installable", lambda: False)
 
     stt_config: Any = "enabled" if scalar_via == "argument" else None
     result = stt_lease.acquire_stt_lease("desktop:voice-input:scalar", stt_config)

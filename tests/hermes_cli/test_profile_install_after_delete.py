@@ -113,7 +113,11 @@ def test_ghost_shell_with_tombstone_recovers_with_force(profile_env):
     create_profile(NAME, no_alias=True, no_skills=True)
     _delete()
     profile_dir = get_profile_dir(NAME)
-    (profile_dir / "logs").mkdir(parents=True)
+    # Upstream's retired-home audit hook refuses this mkdir in-process; the shell still arises from a writer
+    # the hook does not cover (another process, a dir_fd mkdir), which the guard-off context stands in for.
+    from hermes_constants import restoring_profile_homes
+    with restoring_profile_homes():
+        (profile_dir / "logs").mkdir(parents=True)
     assert named_profile_is_deleted(profile_dir)
 
     install_distribution(str(_distribution(profile_env)), name=NAME, force=True)

@@ -462,8 +462,9 @@ def test_ctxpkg_config_defaults():
     }
     assert DEFAULT_MAX_EPISODE_CHARS == DEFAULT_CONFIG["ctxpkg"]["max_episode_chars"]
 
-    # The leaves are documented, and the docs name the engine's knobs.
-    docs = Path(__file__).resolve().parents[2] / "website" / "docs" / "user-guide" / "configuration.md"
+    # The leaves are documented, and the docs name the engine's knobs (upstream moved the docs to apps/docs).
+    docs = (Path(__file__).resolve().parents[2] / "apps" / "docs" / "content" / "en" / "user-guide"
+            / "configuration.mdx")
     text = docs.read_text(encoding="utf-8")
     for leaf in ("ctxpkg.warm_turns", "ctxpkg.max_episode_chars", "ctxpkg.summary_max_chars",
                  "ctxpkg.view", "ctxpkg.debug", "ctxpkg.structure", "structure.keep_turns"):

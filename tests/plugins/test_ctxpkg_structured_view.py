@@ -372,7 +372,7 @@ def _build_request(agent, messages, current_turn_user_idx):
 
     request, _system_text = build_api_messages(
         agent, messages, current_turn_user_idx=current_turn_user_idx, ext_prefetch_cache=None,
-        plugin_user_context=None, moa_config=None, active_system_prompt="You are a driver.",
+        plugin_user_context=None, active_system_prompt="You are a driver.",
     )
     return request
 

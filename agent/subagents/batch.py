@@ -116,7 +116,7 @@ def _report_child_done(parent_agent, spinner_ref, entry, tag, task_labels, n_tas
         with _quiet("Spinner update_text failed: %s"):
             spinner_ref.update_text(f"🔀 {'[' + tag + '] ' if tag else ''}{remaining} task{'s' if remaining != 1 else ''} remaining")
 
-def _record_finished_child(batch: _Batch, entry: Any, honor_parent_interrupt: bool) -> None:
+def _record_finished_child(batch: _Batch, entry: Any, honor_parent_interrupt: bool) -> Optional[str]:
     """Detached (background) unit: durably record a child on the unit's own row the moment it finishes, so an owner
     death before the unit's join — or anywhere before its durable completion write, the whole remaining window for a
     one-child unit — loses only children still running, never finished work (#116000). Best-effort by construction:
@@ -130,7 +130,8 @@ def _record_finished_child(batch: _Batch, entry: Any, honor_parent_interrupt: bo
         from tools.delegate_children import stamp_completion_entry
         child = next((c for (i, _task, c) in batch.children if i == entry.get("task_index")), None)
         stamp_completion_entry(entry, child)
-        record_unit_child(batch.unit_id, entry)
+        return record_unit_child(batch.unit_id, entry)
+    return None
 
 
 def _waiting_on_resume(entry: dict[str, Any]) -> bool:
@@ -205,10 +206,10 @@ def _run_children_parallel(batch: _Batch, results: list, *, honor_parent_interru
                 entry = _entry_of(future, futures[future])
                 results.append(entry)
                 # Detached unit: a crash before the join must not lose children that already finished.
-                _record_finished_child(batch, entry, honor_parent_interrupt)
+                delivery = _record_finished_child(batch, entry, honor_parent_interrupt)
                 _report_child_done(parent_agent, spinner_ref, entry, _tag, task_labels, n_tasks, n_here - len(results))
                 if (not honor_parent_interrupt and batch.unit_id and entry.get("status") in SUBAGENT_FAILURE_STATUSES
-                        and len(results) < n_here and not _waiting_on_resume(entry)):
+                        and delivery != "dropped" and len(results) < n_here and not _waiting_on_resume(entry)):
                     # Detached unit, a sibling is still running: tell the parent NOW, not when the last one finishes.
                     # Non-durable and separate from the unit's final result (which is still delivered once). A child
                     # promised an automatic resume is not failed: it reports once, later (auto_resume).
@@ -568,6 +569,9 @@ def _refuse_detached_only(batch: _Batch, why: str) -> str:
     """A detached-only batch that cannot detach: nothing ran, its children are released."""
     from tools.registry import tool_error
     for _, _, child in batch.children:
+        # The scheduler refunds this refusal. A separate hand-back would clear its claim first.
+        if getattr(child, "_delegate_stop_requested", False) is not True:
+            child._delegate_claim = None
         _release_unstarted_child(batch, child)
     return tool_error(f"Not continued: {why}.")
 

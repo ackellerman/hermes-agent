@@ -282,6 +282,9 @@ def test_run_voice_reply_waits_behind_a_brief(monkeypatch):
     runner = object.__new__(GatewayRunner)
     runner._delivery_adapter_for = lambda source: adapter
     runner._get_guild_id = lambda event: GUILD
+    # Upstream routes the reply's guild through _voice_call_guild_for (live object or call binding);
+    # this test is about queueing behind a brief, not guild resolution, so pin it to the call's guild.
+    runner._voice_call_guild_for = lambda event, source, adapter: GUILD
     event = SimpleNamespace(source=SimpleNamespace(chat_id=CHAT_ID))
 
     async def go():

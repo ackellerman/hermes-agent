@@ -169,7 +169,7 @@ async def test_the_create_then_attach_branch_never_compares_the_launch_policy(mo
             return snapshot
 
     @asynccontextmanager
-    async def connected():
+    async def connected(**_kw):  # upstream passes sessions_only=<oneshot>
         yield Peer()
 
     async def rendered(self, query, *, oneshot):

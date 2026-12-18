@@ -6,6 +6,8 @@ without a row is a defect in this ledger, not an untracked feature. Each row nee
 or a dated operator-approved exception. Remove the local patch (and its row) once upstream has merged
 an equivalent and the emitted behaviour is verified.
 
+Synced 2026-12-19: `upstream/main` `02e96c8f79` merged into `development` (657 upstream commits; 49 conflicted paths). No carry retired: none of this ledger's upstream PRs landed. Moves that rows now point through: the Discord `VoiceReceiver` (C3 bot exclusion, #75078 gate + ring, ready gate) lives in `plugins/platforms/discord/voice/receiver.py` (upstream 917faef361) — inference is per packet and never stored as an SSRC mapping, so held frames replay attributed only once SPEAKING maps the SSRC; docs moved from `website/docs/` to `apps/docs/content/en/`; the Local Whisper CUDA 12 preload runs on Linux only, so Windows `auto` keeps upstream's try-CUDA-then-CPU fallback. Plan and test triage: `docs/2026-12-18-upstream-sync-02e96c8f79/` beside the checkout.
+
 Synced 2026-11-27: `upstream/main` `b98c388a880b` merged into `development`; the four carries #154163, #153565, #153385 and #153275 are upstream's own history now, their rows retired.
 
 | Upstream PR | Local commit | Purpose | Added | Remove when |

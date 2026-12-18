@@ -43,7 +43,9 @@ class _FakeVoiceClient:
 
 
 class _FakeReceiver:
-    def __init__(self, vc, allowed_user_ids=None):
+    # The fork's join passes fleet_bot_ids/drop_bot_audio too. The fork swallowed a construction
+    # TypeError; upstream's join now lets it propagate, so the fake must take the full signature.
+    def __init__(self, vc, allowed_user_ids=None, fleet_bot_ids=None, drop_bot_audio=True):
         self._running = False
 
     def start(self):

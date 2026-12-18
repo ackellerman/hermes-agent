@@ -460,7 +460,9 @@ def test_install_false_skips_the_lazy_install(local_provider, monkeypatch):
 
     assert installs == []
     assert result["action"] == "error"
-    assert result["error"] == "faster-whisper not installed"
+    # Upstream's _local_stt_unavailable() wraps the reason in a user-facing sentence + setup hint;
+    # the not-installed reason is still what must surface.
+    assert "faster-whisper not installed" in result["error"]
 
 
 def test_default_warm_still_lazy_installs(local_provider, monkeypatch):

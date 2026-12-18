@@ -227,6 +227,11 @@ class DiscordVoiceSessionMixin:
         taken = None
         captured_for = self._voice_text_channels.get(guild_id)
         try:
+            # Stop Grok Voice first (its mic bridge is fed by the receiver we are about to stop);
+            # stop() joins worker threads, so keep it off the event loop.
+            calls = getattr(self, "_voice_live_calls", None)
+            if calls is not None and calls.has_session(guild_id):
+                await asyncio.to_thread(calls.stop, guild_id)
             receiver = self._voice_receivers.pop(guild_id, None)
             pending_inputs = []
             if receiver:

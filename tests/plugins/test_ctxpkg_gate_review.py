@@ -94,7 +94,11 @@ def test_one_user_row_and_sixty_tool_rounds_are_in_the_prompt_or_in_one_entry(ho
                 lost.append(tag)
             elif holders > 1:
                 twice.append(tag)
-    assert len(out) < len(rows), "the compaction cut nothing"
+    # Upstream's reply-turn anchor (#29824, bounded by #131412) keeps the whole active turn in the tail when,
+    # with its older tool results pruned to one-line stubs (each full result an entry), it fits the soft
+    # ceiling: then no row leaves, the bulk does. Either way the prompt must shrink and units must leave it.
+    assert estimate_messages_tokens_rough(out) < estimate_messages_tokens_rough(rows) // 2, "the compaction cut nothing"
+    assert any(f"ZQR{n:03d} END" not in prompt for n in range(1, 61)), "no unit left the prompt"
     assert not lost, f"{len(lost)} units are in neither the prompt nor an entry: {lost[:6]}"
     assert not twice, f"{len(twice)} units are in more than one entry: {twice[:6]}"
     assert files, "no entry was written"
